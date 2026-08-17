@@ -4,6 +4,7 @@ from hashlib import sha256
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models
@@ -237,7 +238,23 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
         raise HTTPException(status_code=400, detail="test case version is invalid")
     run = models.TestRun(project_id=project_id, environment_id=env.id, test_case_version_id=version.id, status="created", idempotency_key=payload.idempotency_key, requested_by=payload.requested_by, executor_kind=payload.executor_kind, timeout_seconds=payload.timeout_seconds)
     db.add(run)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(models.TestRun).filter(models.TestRun.project_id == project_id, models.TestRun.idempotency_key == payload.idempotency_key).first()
+        if existing is None:
+            raise
+        same_request = (
+            existing.environment_id == payload.environment_id
+            and existing.test_case_version_id == payload.test_case_version_id
+            and existing.requested_by == payload.requested_by
+            and existing.executor_kind == payload.executor_kind
+            and existing.timeout_seconds == payload.timeout_seconds
+        )
+        if not same_request:
+            raise HTTPException(status_code=409, detail="idempotency key is already bound to a different request")
+        return serialize_run(db, existing)
     attempt = models.TestAttempt(run_id=run.id, attempt_number=1, status="queued")
     db.add(attempt)
     run.status = "queued"
