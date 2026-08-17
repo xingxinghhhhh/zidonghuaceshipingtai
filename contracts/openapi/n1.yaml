@@ -1,0 +1,29 @@
+openapi: 3.1.0
+info:
+  title: Enterprise TestOps Platform N1
+  version: 0.1.0
+servers:
+  - url: http://localhost:8000
+paths:
+  /healthz:
+    get: {responses: {"200": {description: healthy}}}
+  /readyz:
+    get: {responses: {"200": {description: ready}}}
+  /api/v1/projects:
+    post: {operationId: createProject, responses: {"201": {description: created}}}
+  /api/v1/projects/{project_id}/environments:
+    post: {responses: {"201": {description: created}, "403": {description: forbidden}}}
+  /api/v1/projects/{project_id}/test-cases:
+    post: {responses: {"201": {description: created}, "422": {description: invalid}}}
+  /api/v1/projects/{project_id}/runs:
+    post: {responses: {"201": {description: queued}, "400": {description: invalid}}}
+  /api/v1/runs/{run_id}:
+    get: {responses: {"200": {description: run}}}
+  /api/v1/runs/{run_id}/cancel:
+    post: {responses: {"200": {description: cancelled}}}
+  /api/v1/runs/{run_id}/retry:
+    post: {responses: {"200": {description: retried}}}
+  /api/v1/runs/{run_id}/artifacts:
+    get: {responses: {"200": {description: artifacts}}}
+  /api/v1/ci/projects/{project_id}/runs:
+    post: {responses: {"201": {description: queued}}}

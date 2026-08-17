@@ -1,0 +1,17 @@
+.venv/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.env
+*.db
+.artifacts/
+.next/
+node_modules/
+dist/
+coverage/
+.coverage
+playwright-report/
+test-results/

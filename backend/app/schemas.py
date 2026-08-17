@@ -1,0 +1,173 @@
+from datetime import datetime
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .redaction import contains_forbidden_execution_key
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProjectCreate(StrictModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class ProjectOut(StrictModel):
+    id: str
+    name: str
+    owner_actor: str
+    created_at: datetime
+
+
+class EnvironmentCreate(StrictModel):
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=1, max_length=500)
+    variables: dict[str, str] = Field(default_factory=dict)
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def require_http_base_url(self) -> "EnvironmentCreate":
+        parsed = urlparse(self.base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+            raise ValueError("base_url must be an http(s) URL without embedded credentials")
+        return self
+
+
+class EnvironmentOut(StrictModel):
+    id: str
+    project_id: str
+    name: str
+    base_url: str
+    variables: dict[str, str]
+    enabled: bool
+    created_at: datetime
+
+
+class Assertion(StrictModel):
+    type: Literal["status_code"]
+    expected: int = Field(ge=100, le=599)
+
+
+class ApiCaseV1(StrictModel):
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+    url: str = Field(min_length=1, max_length=1000)
+    headers: dict[str, str] = Field(default_factory=dict)
+    query: dict[str, str] = Field(default_factory=dict)
+    body: Any | None = None
+    assertions: list[Assertion] = Field(default_factory=list)
+    timeout_seconds: int = Field(default=30, ge=1, le=300)
+    credential_refs: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def reject_inline_secrets(self) -> "ApiCaseV1":
+        if not self.url.startswith("/") or self.url.startswith("//"):
+            raise ValueError("url must be a relative path under the selected environment")
+        if "\\" in self.url or "/../" in f"/{self.url.lstrip('/')}/":
+            raise ValueError("url must not contain filesystem-style traversal")
+        forbidden_key = contains_forbidden_execution_key(self.body)
+        if forbidden_key is not None:
+            raise ValueError(f"declarative API cases cannot contain execution field: {forbidden_key}")
+        sensitive = {"authorization", "cookie", "set-cookie", "password", "token", "secret", "api-key", "api_key"}
+        for key, value in self.headers.items():
+            if key.lower() in sensitive and value:
+                raise ValueError("sensitive headers must use credential_refs")
+        return self
+
+
+class TestCaseCreate(StrictModel):
+    name: str = Field(min_length=1, max_length=160)
+    payload: ApiCaseV1
+
+
+class TestCaseVersionCreate(StrictModel):
+    payload: ApiCaseV1
+
+
+class TestCaseVersionOut(StrictModel):
+    id: str
+    test_case_id: str
+    version: int
+    schema_version: str
+    payload: ApiCaseV1
+    created_at: datetime
+
+
+class TestCaseOut(StrictModel):
+    id: str
+    project_id: str
+    name: str
+    versions: list[TestCaseVersionOut]
+    created_at: datetime
+
+
+class RunCreate(StrictModel):
+    environment_id: str
+    test_case_version_id: str
+    requested_by: str = Field(default="local-admin", min_length=1, max_length=120)
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    timeout_seconds: int = Field(default=30, ge=1, le=300)
+    executor_kind: Literal["api"] = "api"
+
+
+class AttemptOut(StrictModel):
+    id: str
+    attempt_number: int
+    status: str
+    worker_id: str | None
+    lease_id: str | None
+    leased_at: datetime | None
+    heartbeat_at: datetime | None
+    error_code: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class ArtifactOut(StrictModel):
+    id: str
+    kind: str
+    object_key: str
+    sha256: str
+    byte_size: int
+    content_type: str
+    created_at: datetime
+
+
+class AuditOut(StrictModel):
+    id: str
+    actor: str
+    action: str
+    resource_type: str
+    resource_id: str
+    metadata: dict[str, Any]
+    created_at: datetime
+
+
+class RunOut(StrictModel):
+    id: str
+    project_id: str
+    environment_id: str
+    test_case_version_id: str
+    status: str
+    idempotency_key: str
+    requested_by: str
+    executor_kind: str
+    timeout_seconds: int
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+    attempts: list[AttemptOut] = Field(default_factory=list)
+    artifacts: list[ArtifactOut] = Field(default_factory=list)
+
+
+class WorkerRegister(StrictModel):
+    worker_id: str = Field(min_length=1, max_length=120)
+    protocol_version: str = "worker-v1"
+    capabilities: list[str] = Field(default_factory=lambda: ["api"])
+
+
+class WorkerHeartbeat(StrictModel):
+    worker_id: str
+    status: Literal["online", "draining", "offline"] = "online"

@@ -1,0 +1,38 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    app_env: str = "development"
+    database_url: str = "sqlite:///./testops.db"
+    artifact_root: str = "./.artifacts"
+    artifact_backend: str = "local"
+    execution_mode: str = "inline"
+    celery_broker_url: str = "redis://localhost:6379/0"
+    celery_result_backend: str = "redis://localhost:6379/1"
+    worker_lease_seconds: int = 30
+    worker_heartbeat_interval_seconds: int = 5
+    worker_id: str = "celery-worker-1"
+    task_image: str = "enterprise-testops-platform-worker"
+    task_container_network: str | None = None
+    task_cpu_limit: int = 500_000_000
+    task_memory_limit: str = "256m"
+    task_pids_limit: int = 64
+    task_timeout_grace_seconds: int = 5
+    task_allowed_hosts: str = "fixture"
+    s3_endpoint_url: str | None = None
+    s3_bucket: str = "testops-artifacts"
+    s3_access_key: str = "minioadmin"
+    s3_secret_key: str = "minioadmin"
+    s3_region: str = "us-east-1"
+    api_base_url: str = "http://localhost:8000"
+    web_origin: str = "http://localhost:3000"
+    fixture_base_url: str = "http://localhost:8010"
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

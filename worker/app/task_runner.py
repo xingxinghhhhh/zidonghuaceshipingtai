@@ -1,0 +1,49 @@
+"""Fixed, declaration-only API runner executed inside a short-lived container."""
+
+import json
+import os
+from urllib.parse import urlparse
+
+import httpx
+
+from backend.app.schemas import ApiCaseV1
+
+
+def _result(status: str, error_code: str | None, response: dict[str, object]) -> None:
+    print(json.dumps({"protocol_version": "task-result-v1", "status": status, "error_code": error_code, "response": response}, separators=(",", ":")))
+
+
+def main() -> None:
+    try:
+        payload = json.loads(os.environ["TASK_PAYLOAD"])
+        case = ApiCaseV1.model_validate(payload["case"])
+        request_url = str(payload["request_url"])
+        allowed_hosts = {host.strip().lower() for host in os.environ.get("TASK_ALLOWED_HOSTS", "").split(",") if host.strip()}
+        host = (urlparse(request_url).hostname or "").lower()
+        if not host or host not in allowed_hosts:
+            _result("infra_error", "task_url_not_allowed", {"error": "target host is not allowlisted"})
+            return
+        timeout_seconds = min(case.timeout_seconds, int(payload["timeout_seconds"]))
+        with httpx.Client(timeout=timeout_seconds) as client:
+            response = client.request(case.method, request_url, params=case.query, headers=case.headers, json=case.body)
+        response_body: object = response.text[:10000]
+        try:
+            response_body = response.json()
+        except ValueError:
+            pass
+        response_record = {"status_code": response.status_code, "headers": dict(response.headers), "body": response_body}
+        for assertion in case.assertions:
+            if assertion.type == "status_code" and response.status_code != assertion.expected:
+                _result("failed", "assertion_failed", response_record)
+                return
+        _result("passed", None, response_record)
+    except httpx.TimeoutException:
+        _result("timeout", "request_timeout", {"error": "request timeout"})
+    except httpx.HTTPError as exc:
+        _result("infra_error", "environment_error", {"error": type(exc).__name__})
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        _result("infra_error", "task_protocol_error", {"error": type(exc).__name__})
+
+
+if __name__ == "__main__":
+    main()
