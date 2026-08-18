@@ -1,7 +1,8 @@
 from typing import Any
 
 from backend.app.execution import RequestResult
-from backend.app.schemas import ApiCaseV1
+from backend.app.schemas import ApiCaseV1, ApiCaseV2
+from backend.app.variables import ResolvedCase
 from worker.app.container_runtime import TaskContainerRuntime
 
 CASE = ApiCaseV1.model_validate({"method": "GET", "url": "/health", "assertions": [{"type": "status_code", "expected": 200}]})
@@ -13,6 +14,31 @@ class FakeContainer:
         self.output = logs
         self.killed = False
         self.removed = False
+        self.stdin = bytearray()
+        self.id = "container-id"
+
+    class _Stream:
+        def __init__(self, owner: "FakeContainer") -> None:
+            self._sock = self
+            self.owner = owner
+
+        def sendall(self, payload: bytes) -> None:
+            self.owner.stdin.extend(payload)
+
+        def settimeout(self, _timeout: float) -> None:
+            return
+
+        def recv(self, _size: int) -> bytes:
+            return self.owner.output
+
+        def shutdown(self, _how: int) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    def attach(self, **_kwargs: object) -> "FakeContainer._Stream":
+        return self._Stream(self)
 
     def wait(self, **_kwargs: object) -> dict[str, int]:
         return self.wait_result
@@ -40,6 +66,21 @@ class FakeContainers:
 class FakeClient:
     def __init__(self, container: FakeContainer) -> None:
         self.containers = FakeContainers(container)
+        self.api = FakeAPI(container)
+
+
+class FakeAPI:
+    def __init__(self, container: FakeContainer) -> None:
+        self.container = container
+
+    def exec_create(self, _container_id: str, _command: list[str], **_kwargs: object) -> dict[str, str]:
+        return {"Id": "exec-id"}
+
+    def exec_start(self, _exec_id: str, **_kwargs: object) -> FakeContainer._Stream:
+        return self.container._Stream(self.container)
+
+    def exec_inspect(self, _exec_id: str) -> dict[str, object]:
+        return {"Running": False, "ExitCode": 0}
 
 
 def envelope(status: str = "passed", error_code: str | None = None) -> bytes:
@@ -85,3 +126,16 @@ def test_task_container_timeout_kills_and_cleans_up() -> None:
     assert result.error_code == "task_container_timeout"
     assert container.killed is True
     assert container.removed is True
+
+
+def test_v2_secret_payload_uses_stdin_and_never_task_payload_environment() -> None:
+    container = FakeContainer({"StatusCode": 0}, envelope())
+    client = FakeClient(container)
+    case = ApiCaseV2(method="GET", url="/health", headers={"x-token": "resolved-secret"})
+    result = TaskContainerRuntime(client).run(ResolvedCase(case, ("resolved-secret",)), "http://fixture:8010/health", 10)
+    assert result.status == "passed"
+    kwargs = client.containers.kwargs
+    assert kwargs["stdin_open"] is True
+    assert "TASK_PAYLOAD" not in kwargs["environment"]
+    assert b"resolved-secret" in bytes(container.stdin)
+    assert b"task-request-v2" in bytes(container.stdin)

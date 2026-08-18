@@ -2,11 +2,13 @@
 
 import json
 import os
+import sys
 from urllib.parse import urlparse
 
 import httpx
 
-from backend.app.schemas import ApiCaseV1
+from backend.app.redaction import redact_value
+from backend.app.schemas import ApiCaseV1, ApiCaseV2
 
 
 def _result(status: str, error_code: str | None, response: dict[str, object]) -> None:
@@ -15,8 +17,20 @@ def _result(status: str, error_code: str | None, response: dict[str, object]) ->
 
 def main() -> None:
     try:
-        payload = json.loads(os.environ["TASK_PAYLOAD"])
-        case = ApiCaseV1.model_validate(payload["case"])
+        case: ApiCaseV1 | ApiCaseV2
+        if os.environ.get("TASK_PAYLOAD"):
+            payload = json.loads(os.environ["TASK_PAYLOAD"])
+            case = ApiCaseV1.model_validate(payload["case"])
+            secret_values: tuple[str, ...] = ()
+        else:
+            # The worker sends one newline-terminated request through an exec
+            # TTY, so do not wait for stdin EOF.
+            payload = json.loads(sys.stdin.buffer.readline(16 * 1024 * 1024))
+            if payload.get("protocol_version") != "task-request-v2":
+                _result("infra_error", "task_protocol_error", {"error": "unsupported task request protocol"})
+                return
+            case = ApiCaseV2.model_validate(payload["case"])
+            secret_values = tuple(str(item) for item in payload.get("secret_values", []) if item)
         request_url = str(payload["request_url"])
         allowed_hosts = {host.strip().lower() for host in os.environ.get("TASK_ALLOWED_HOSTS", "").split(",") if host.strip()}
         host = (urlparse(request_url).hostname or "").lower()
@@ -31,7 +45,7 @@ def main() -> None:
             response_body = response.json()
         except ValueError:
             pass
-        response_record = {"status_code": response.status_code, "headers": dict(response.headers), "body": response_body}
+        response_record = redact_value({"status_code": response.status_code, "headers": dict(response.headers), "body": response_body}, secret_values)
         for assertion in case.assertions:
             if assertion.type == "status_code" and response.status_code != assertion.expected:
                 _result("failed", "assertion_failed", response_record)

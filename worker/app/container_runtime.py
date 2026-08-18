@@ -2,11 +2,13 @@
 
 import json
 import os
+import time
 from typing import Any
 
 from backend.app.config import get_settings
 from backend.app.execution import RequestResult
-from backend.app.schemas import ApiCaseV1
+from backend.app.schemas import ApiCaseV1, ApiCaseV2
+from backend.app.variables import ResolvedCase
 
 
 class TaskContainerRuntime:
@@ -28,25 +30,33 @@ class TaskContainerRuntime:
         networks = info.get("NetworkSettings", {}).get("Networks", {})
         return next(iter(networks), None)
 
-    def run(self, case: ApiCaseV1, request_url: str, timeout_seconds: int) -> RequestResult:
+    def run(self, case: ApiCaseV1 | ApiCaseV2 | ResolvedCase, request_url: str, timeout_seconds: int) -> RequestResult:
+        resolved = case if isinstance(case, ResolvedCase) else ResolvedCase(case)
+        request_case = resolved.case
+        use_stdin = isinstance(request_case, ApiCaseV2)
         payload = {
-            "case": case.model_dump(mode="json"),
+            "case": request_case.model_dump(mode="json"),
             "request_url": request_url,
             "timeout_seconds": timeout_seconds,
         }
+        if use_stdin:
+            payload["protocol_version"] = "task-request-v2"
+            payload["secret_values"] = list(resolved.secret_values)
         container: Any | None = None
         result: RequestResult | None = None
         try:
             container = self.client.containers.run(
                 image=self.settings.task_image,
-                command=["python", "-m", "worker.app.task_runner"],
-                environment={
-                    "TASK_PAYLOAD": json.dumps(payload, separators=(",", ":")),
-                    "TASK_ALLOWED_HOSTS": self.settings.task_allowed_hosts,
-                },
+                command=["sleep", str(max(1, timeout_seconds + self.settings.task_timeout_grace_seconds + 2))]
+                if use_stdin
+                else ["python", "-m", "worker.app.task_runner"],
+                environment={"TASK_ALLOWED_HOSTS": self.settings.task_allowed_hosts}
+                if use_stdin
+                else {"TASK_PAYLOAD": json.dumps(payload, separators=(",", ":")), "TASK_ALLOWED_HOSTS": self.settings.task_allowed_hosts},
                 user="10001:10001",
                 network=self._network(),
                 detach=True,
+                stdin_open=use_stdin,
                 remove=False,
                 auto_remove=False,
                 privileged=False,
@@ -57,10 +67,45 @@ class TaskContainerRuntime:
                 mem_limit=self.settings.task_memory_limit,
                 pids_limit=self.settings.task_pids_limit,
                 tmpfs={"/tmp": "size=16m,mode=1777"},
-                labels={"com.enterprise.testops.task": "api-case-v1"},
+                labels={"com.enterprise.testops.task": "api-case-v2" if use_stdin else "api-case-v1"},
             )
             try:
-                wait_result = container.wait(timeout=timeout_seconds + self.settings.task_timeout_grace_seconds)
+                if use_stdin:
+                    exec_id = self.client.api.exec_create(
+                        container.id,
+                        ["sh", "-c", "stty -echo; exec python -m worker.app.task_runner"],
+                        stdin=True,
+                        tty=True,
+                    )["Id"]
+                    stream = self.client.api.exec_start(exec_id, tty=True, stream=False, socket=True)
+                    raw_socket = getattr(stream, "_sock", stream)
+                    raw_socket.settimeout(timeout_seconds + self.settings.task_timeout_grace_seconds)
+                    raw_socket.sendall(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
+                    chunks: list[bytes] = []
+                    deadline = time.monotonic() + timeout_seconds + self.settings.task_timeout_grace_seconds
+                    while time.monotonic() < deadline:
+                        chunk = raw_socket.recv(64 * 1024)
+                        if not chunk:
+                            break
+                        chunks.append(bytes(chunk))
+                        if b"task-result-v1" in b"".join(chunks):
+                            break
+                    logs = b"".join(chunks)
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                    deadline = time.monotonic() + 2
+                    exec_info: dict[str, Any] = {}
+                    while time.monotonic() < deadline:
+                        exec_info = self.client.api.exec_inspect(exec_id)
+                        if not exec_info.get("Running"):
+                            break
+                        time.sleep(0.05)
+                    wait_result = {"StatusCode": int(exec_info.get("ExitCode", 0))}
+                else:
+                    wait_result = container.wait(timeout=timeout_seconds + self.settings.task_timeout_grace_seconds)
+                    logs = container.logs(stdout=True, stderr=True)
             except Exception as exc:  # noqa: BLE001 - Docker SDK exceptions vary by daemon/API version.
                 if "Timeout" in type(exc).__name__:
                     try:
@@ -69,7 +114,6 @@ class TaskContainerRuntime:
                         return RequestResult("infra_error", "task_container_kill_failed", {"error": type(kill_exc).__name__})
                     return RequestResult("timeout", "task_container_timeout", {"error": "task container timeout"})
                 return RequestResult("infra_error", "task_container_runtime_error", {"error": type(exc).__name__})
-            logs = container.logs(stdout=True, stderr=True)
             exit_code = int(wait_result.get("StatusCode", 1))
             if exit_code != 0:
                 return RequestResult("infra_error", "task_container_exit", {"error": f"exit_code_{exit_code}"})

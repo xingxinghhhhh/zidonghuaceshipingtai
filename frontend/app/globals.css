@@ -54,6 +54,9 @@ button:disabled { cursor: wait; opacity: .55; transform: none; }
 .status-dot.failed, .status-dot.infra_error, .status-dot.evidence_incomplete { background: #ff7e8e; box-shadow: 0 0 0 5px rgba(255, 126, 142, .13); }
 .status-dot.timeout { background: #ffc56d; box-shadow: 0 0 0 5px rgba(255, 197, 109, .13); }
 .artifact-list { display: grid; gap: 8px; margin-top: 18px; }
+.config-list { display: grid; gap: 6px; margin-top: 16px; }
+.config-list span { display: flex; justify-content: space-between; gap: 12px; border-top: 1px solid #2b3e5c; padding-top: 8px; }
+.config-list small { color: #91aaff; }
 .artifact { width: 100%; display: flex; align-items: center; justify-content: space-between; text-align: left; background: #111c2d; border: 1px solid #2b3e5c; color: #c8d5eb; padding: 13px; }
 .artifact span:first-child { display: grid; gap: 4px; }
 .artifact > span:last-child { color: #91aaff; font-size: 12px; }

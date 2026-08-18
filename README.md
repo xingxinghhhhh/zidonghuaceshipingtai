@@ -26,6 +26,12 @@ Docker 可用后：
 docker compose up --build -d
 ```
 
+页面 E2E 需要 Compose 已启动，并使用本地 Playwright Chromium：
+
+```powershell
+npm --prefix frontend run e2e
+```
+
 Compose 的 API 会把 Run 投递到 `testops.api` Redis 队列，非 root Celery Worker 领取任务并写回 PostgreSQL；Worker 同时运行 Beat，每 5 秒回收停止心跳的租约。证据写入 MinIO 的 `testops-artifacts` bucket，数据库只保存对象键、哈希、大小和内容类型。共享本地 artifacts 卷仍保留为开发回退，且由镜像初始化为 Worker UID 可写。
 
 异步运行验收：

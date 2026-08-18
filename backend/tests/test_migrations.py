@@ -14,4 +14,4 @@ def test_initial_migration_is_repeatable(tmp_path: Path) -> None:
 
     engine = create_engine(database_url)
     tables = set(inspect(engine).get_table_names())
-    assert {"projects", "test_runs", "test_attempts", "artifacts", "audit_events", "workers"} <= tables
+    assert {"projects", "test_runs", "test_attempts", "artifacts", "audit_events", "workers", "environment_variables", "environment_secrets"} <= tables

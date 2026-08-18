@@ -13,10 +13,11 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .models import Artifact, Environment, TestAttempt, TestCaseVersion, TestRun, WorkerRecord
-from .redaction import redact_json_bytes, redact_value
-from .schemas import ApiCaseV1
+from .redaction import redact_json_bytes, redact_text, redact_value
+from .schemas import ApiCaseV1, ApiCaseV2
 from .state_machine import TERMINAL_STATES, transition
 from .storage import store
+from .variables import ResolvedCase, VariableResolutionError, resolve_case_v2
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,8 @@ class RequestResult:
     response: dict[str, Any]
 
 
-RequestRunner = Callable[[ApiCaseV1, str, int], RequestResult]
+RequestCase = ApiCaseV1 | ApiCaseV2 | ResolvedCase
+RequestRunner = Callable[[RequestCase, str, int], RequestResult]
 REQUIRED_ARTIFACT_KINDS = frozenset({"result.json", "request-response.json", "junit.xml", "execution.log"})
 
 
@@ -61,17 +63,19 @@ def _artifact(db: Session, run: TestRun, attempt: TestAttempt, kind: str, conten
     )
 
 
-def _direct_request(case: ApiCaseV1, request_url: str, timeout_seconds: int) -> RequestResult:
+def _direct_request(case: RequestCase, request_url: str, timeout_seconds: int) -> RequestResult:
+    secret_values = case.secret_values if isinstance(case, ResolvedCase) else ()
+    request_case = case.case if isinstance(case, ResolvedCase) else case
     try:
-        with httpx.Client(timeout=min(case.timeout_seconds, timeout_seconds)) as client:
-            response = client.request(case.method, request_url, params=case.query, headers=case.headers, json=case.body)
+        with httpx.Client(timeout=min(request_case.timeout_seconds, timeout_seconds)) as client:
+            response = client.request(request_case.method, request_url, params=request_case.query, headers=request_case.headers, json=request_case.body)
         response_body: Any = response.text[:10000]
         try:
             response_body = response.json()
         except ValueError:
             pass
-        response_record = {"status_code": response.status_code, "headers": dict(response.headers), "body": response_body}
-        for assertion in case.assertions:
+        response_record = redact_value({"status_code": response.status_code, "headers": dict(response.headers), "body": response_body}, secret_values)
+        for assertion in request_case.assertions:
             if assertion.type == "status_code" and response.status_code != assertion.expected:
                 return RequestResult("failed", "assertion_failed", response_record)
         return RequestResult("passed", None, response_record)
@@ -229,16 +233,29 @@ def execute_run(
     started = time.monotonic()
     request_record: dict[str, Any] = {}
     response_record: dict[str, Any] = {}
+    secret_values: tuple[str, ...] = ()
     outcome = "passed"
     error_code: str | None = None
     try:
-        case = ApiCaseV1.model_validate(json.loads(version.payload_json))
-        request_url = f"{env.base_url.rstrip('/')}/{case.url.lstrip('/')}"
-        request_record = {"method": case.method, "url": request_url, "query": case.query, "body": case.body, "headers": case.headers}
+        if version.schema_version == "api-case-v2":
+            raw_case = ApiCaseV2.model_validate(json.loads(version.payload_json))
+            resolved_case = resolve_case_v2(db, run, attempt, env, raw_case)
+            case: RequestCase = resolved_case
+            request_case = resolved_case.case
+            secret_values = resolved_case.secret_values
+        else:
+            case = ApiCaseV1.model_validate(json.loads(version.payload_json))
+            request_case = case
+        request_url = f"{env.base_url.rstrip('/')}/{request_case.url.lstrip('/')}"
+        request_record = {"method": request_case.method, "url": request_url, "query": request_case.query, "body": request_case.body, "headers": request_case.headers}
         request_result = request_runner(case, request_url, run.timeout_seconds) if request_runner else _direct_request(case, request_url, run.timeout_seconds)
         outcome = request_result.status
         error_code = request_result.error_code
         response_record = request_result.response
+    except VariableResolutionError as exc:
+        outcome = "infra_error"
+        error_code = exc.error_code
+        response_record = {"error": exc.error_code}
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         outcome = "infra_error"
         error_code = "worker_exception"
@@ -248,20 +265,21 @@ def execute_run(
     result = {
         "schema_version": "result-v1", "run_id": run.id, "attempt_id": attempt.id,
         "status": outcome, "error_code": error_code, "duration_ms": duration_ms,
-        "request": redact_value(request_record), "response": redact_value(response_record),
+        "request": redact_value(request_record, secret_values), "response": redact_value(response_record, secret_values),
         "executor_kind": run.executor_kind, "worker_id": worker_id,
     }
     failures = 1 if outcome != "passed" else 0
-    junit = '<?xml version="1.0" encoding="UTF-8"?>' + f'<testsuite tests="1" failures="{failures}">' + f'<testcase classname="api-case-v1" name="{run.id}">' + (f'<failure message="{error_code or outcome}" />' if failures else "") + "</testcase></testsuite>"
-    log = redact_json_bytes({"event": "api_execution", "status": outcome, "error_code": error_code, "duration_ms": duration_ms})
+    junit = '<?xml version="1.0" encoding="UTF-8"?>' + f'<testsuite tests="1" failures="{failures}">' + f'<testcase classname="{version.schema_version}" name="{run.id}">' + (f'<failure message="{error_code or outcome}" />' if failures else "") + "</testcase></testsuite>"
+    junit = redact_text(junit, secret_values)
+    log = redact_json_bytes({"event": "api_execution", "status": outcome, "error_code": error_code, "duration_ms": duration_ms}, secret_values)
     if not _is_owned(db, run, attempt, worker_id, lease_id):
         return run
     run.status = transition(run.status, "finalizing")
     attempt.status = "finalizing"
     db.commit()
     required_artifacts = (
-        ("result.json", redact_json_bytes(result), "application/json"),
-        ("request-response.json", redact_json_bytes({"request": request_record, "response": response_record}), "application/json"),
+        ("result.json", redact_json_bytes(result, secret_values), "application/json"),
+        ("request-response.json", redact_json_bytes({"request": request_record, "response": response_record}, secret_values), "application/json"),
         ("junit.xml", junit.encode(), "application/xml"),
         ("execution.log", log, "text/plain"),
     )

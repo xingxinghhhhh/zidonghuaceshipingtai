@@ -31,7 +31,9 @@ export async function getMe(): Promise<User> { return apiRequest<User>("/api/v1/
 
 export type User = { id: string; username: string; platform_role: string | null; active: boolean; created_at: string };
 export type Project = { id: string; name: string; owner_actor: string; owner_user_id?: string | null };
-export type Environment = { id: string; name: string; base_url: string; enabled: boolean };
+export type Environment = { id: string; project_id?: string; name: string; base_url: string; variables?: Record<string, string>; enabled: boolean };
+export type EnvironmentVariable = { name: string; value: string; value_type: "plain"; updated_at: string };
+export type EnvironmentSecret = { name: string; configured: true; updated_at: string };
 export type Version = { id: string; version: number; schema_version: string; payload: Record<string, unknown> };
 export type TestCase = { id: string; name: string; versions: Version[] };
 export type Artifact = { id: string; kind: string; object_key: string; sha256: string; byte_size: number; content_type: string };

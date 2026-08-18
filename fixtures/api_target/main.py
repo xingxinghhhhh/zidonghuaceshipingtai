@@ -1,4 +1,5 @@
 import time
+from hashlib import sha256
 
 from fastapi import FastAPI, Header
 from pydantic import BaseModel
@@ -28,4 +29,7 @@ def status(status_code: int) -> dict[str, int]:
 
 @app.post("/echo")
 def echo(body: EchoBody, x_fixture_token: str | None = Header(default=None)) -> dict[str, str | None]:
-    return {"value": body.value, "fixture_token": "<redacted>" if x_fixture_token else None}
+    return {
+        "value": body.value,
+        "fixture_value_sha256": sha256(x_fixture_token.encode()).hexdigest() if x_fixture_token else None,
+    }

@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Enterprise TestOps Platform N4
+  title: Enterprise TestOps Platform N5
   version: 0.1.0
 servers:
   - url: http://localhost:8000
@@ -13,6 +13,18 @@ paths:
     post: {operationId: createProject, responses: {"201": {description: created}}}
   /api/v1/projects/{project_id}/environments:
     post: {responses: {"201": {description: created}, "403": {description: forbidden}}}
+  /api/v1/environments/{environment_id}:
+    get: {responses: {"200": {description: environment metadata and non-sensitive variables}}}
+  /api/v1/environments/{environment_id}/variables:
+    get: {responses: {"200": {description: non-sensitive variables}}}
+  /api/v1/environments/{environment_id}/variables/{name}:
+    put: {responses: {"200": {description: variable saved}, "403": {description: project administrator required}}}
+    delete: {responses: {"204": {description: variable deleted}, "403": {description: project administrator required}}}
+  /api/v1/environments/{environment_id}/secrets:
+    get: {responses: {"200": {description: secret metadata only}, "403": {description: tester or administrator required}}}
+  /api/v1/environments/{environment_id}/secrets/{name}:
+    put: {responses: {"200": {description: write-only secret metadata}, "403": {description: project administrator required}, "503": {description: encryption unavailable}}}
+    delete: {responses: {"204": {description: secret deleted}, "403": {description: project administrator required}}}
   /api/v1/projects/{project_id}/test-cases:
     post: {responses: {"201": {description: created}, "422": {description: invalid}}}
   /api/v1/projects/{project_id}/test-plans:

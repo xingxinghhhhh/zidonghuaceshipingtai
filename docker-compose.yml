@@ -50,6 +50,7 @@ services:
       WEB_ORIGIN: http://localhost:3000
       FIXTURE_BASE_URL: http://fixture:8010
       WORKER_SERVICE_TOKEN: worker-dev-only
+      SECRET_MASTER_KEY: testops-compose-dev-master-key-change-me
       COOKIE_SECURE: "false"
     command: sh -c "alembic upgrade head && uvicorn backend.app.main:app --host 0.0.0.0 --port 8000"
     volumes: ["artifacts:/data/artifacts"]
@@ -87,6 +88,7 @@ services:
       S3_REGION: us-east-1
       FIXTURE_BASE_URL: http://fixture:8010
       WORKER_SERVICE_TOKEN: worker-dev-only
+      SECRET_MASTER_KEY: testops-compose-dev-master-key-change-me
     command: celery -A backend.app.tasks.celery_app worker --loglevel=INFO --concurrency=1 --queues=testops.api --hostname=testops-worker@%h --beat --schedule=/tmp/celerybeat-schedule
     user: "10001:10001"
     group_add: ["0"]

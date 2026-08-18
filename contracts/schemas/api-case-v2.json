@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://testops.local/schemas/api-case-v2.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["method", "url", "assertions", "timeout_seconds"],
+  "properties": {
+    "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+    "url": {"type": "string", "pattern": "^/(?!/|.*\\\\|.*\\.\\./).+"},
+    "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+    "query": {"type": "object", "additionalProperties": {"type": "string"}},
+    "body": {},
+    "assertions": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["type", "expected"], "properties": {"type": {"const": "status_code"}, "expected": {"type": "integer", "minimum": 100, "maximum": 599}}}},
+    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300}
+  },
+  "$comment": "Complete references {{var.name}} or {{secret.name}} are allowed only in header values, query values, and JSON body scalar values. No expressions or concatenation."
+}

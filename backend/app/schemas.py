@@ -78,6 +78,27 @@ class EnvironmentOut(StrictModel):
     created_at: datetime
 
 
+class EnvironmentVariablePut(StrictModel):
+    value: str = Field(max_length=10000)
+
+
+class EnvironmentVariableOut(StrictModel):
+    name: str
+    value: str
+    value_type: Literal["plain"] = "plain"
+    updated_at: datetime
+
+
+class EnvironmentSecretPut(StrictModel):
+    value: str = Field(min_length=1, max_length=10000)
+
+
+class EnvironmentSecretOut(StrictModel):
+    name: str
+    configured: Literal[True] = True
+    updated_at: datetime
+
+
 class Assertion(StrictModel):
     type: Literal["status_code"]
     expected: int = Field(ge=100, le=599)
@@ -109,13 +130,82 @@ class ApiCaseV1(StrictModel):
         return self
 
 
+def _reject_reference_concatenation(value: Any) -> None:
+    if isinstance(value, str) and "{{" in value:
+        if not (value.startswith("{{") and value.endswith("}}") and value.count("{{") == 1 and value.count("}}") == 1):
+            raise ValueError("variable references must occupy a complete scalar value")
+    elif isinstance(value, list):
+        for item in value:
+            _reject_reference_concatenation(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if "{{" in str(key):
+                raise ValueError("variables cannot be used as JSON field names")
+            _reject_reference_concatenation(item)
+
+
+class ApiCaseV2(StrictModel):
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+    url: str = Field(min_length=1, max_length=1000)
+    headers: dict[str, str] = Field(default_factory=dict)
+    query: dict[str, str] = Field(default_factory=dict)
+    body: Any | None = None
+    assertions: list[Assertion] = Field(default_factory=list)
+    timeout_seconds: int = Field(default=30, ge=1, le=300)
+
+    @model_validator(mode="after")
+    def validate_references(self) -> "ApiCaseV2":
+        if not self.url.startswith("/") or self.url.startswith("//"):
+            raise ValueError("url must be a relative path under the selected environment")
+        if "{{" in self.url or "\\" in self.url or "/../" in f"/{self.url.lstrip('/')}/":
+            raise ValueError("url cannot contain variable references or traversal")
+        if contains_forbidden_execution_key(self.body) is not None:
+            raise ValueError("declarative API cases cannot contain execution fields")
+        _reject_reference_concatenation(self.headers)
+        _reject_reference_concatenation(self.query)
+        _reject_reference_concatenation(self.body)
+        return self
+
+
 class TestCaseCreate(StrictModel):
     name: str = Field(min_length=1, max_length=160)
-    payload: ApiCaseV1
+    schema_version: Literal["api-case-v1", "api-case-v2"] = "api-case-v1"
+    payload: ApiCaseV1 | ApiCaseV2
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_schema_payload(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("schema_version") == "api-case-v2":
+            value = dict(value)
+            value["payload"] = ApiCaseV2.model_validate(value["payload"])
+        return value
+
+    @model_validator(mode="after")
+    def ensure_schema_payload(self) -> "TestCaseCreate":
+        expected = ApiCaseV2 if self.schema_version == "api-case-v2" else ApiCaseV1
+        if not isinstance(self.payload, expected):
+            raise TypeError("schema_version does not match payload contract")
+        return self
 
 
 class TestCaseVersionCreate(StrictModel):
-    payload: ApiCaseV1
+    schema_version: Literal["api-case-v1", "api-case-v2"] = "api-case-v1"
+    payload: ApiCaseV1 | ApiCaseV2
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_schema_payload(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("schema_version") == "api-case-v2":
+            value = dict(value)
+            value["payload"] = ApiCaseV2.model_validate(value["payload"])
+        return value
+
+    @model_validator(mode="after")
+    def ensure_schema_payload(self) -> "TestCaseVersionCreate":
+        expected = ApiCaseV2 if self.schema_version == "api-case-v2" else ApiCaseV1
+        if not isinstance(self.payload, expected):
+            raise TypeError("schema_version does not match payload contract")
+        return self
 
 
 class TestCaseVersionOut(StrictModel):
@@ -123,7 +213,7 @@ class TestCaseVersionOut(StrictModel):
     test_case_id: str
     version: int
     schema_version: str
-    payload: ApiCaseV1
+    payload: ApiCaseV1 | ApiCaseV2
     created_at: datetime
 
 

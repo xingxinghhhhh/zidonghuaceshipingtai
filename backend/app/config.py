@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     auth_rate_limit_attempts: int = 10
     auth_rate_limit_window_seconds: int = 300
     worker_service_token: str = "worker-dev-only"
+    secret_master_key: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

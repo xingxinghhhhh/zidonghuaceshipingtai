@@ -34,6 +34,7 @@ from .auth import (
     verify_password,
 )
 from .config import get_settings
+from .crypto import SecretKeyUnavailable, assert_key_configured, encrypt_secret
 from .db import assert_database_ready, get_db, init_db
 from .execution import execute_run, register_worker
 from .plans import (
@@ -56,6 +57,10 @@ from .schemas import (
     CITokenOut,
     EnvironmentCreate,
     EnvironmentOut,
+    EnvironmentSecretOut,
+    EnvironmentSecretPut,
+    EnvironmentVariableOut,
+    EnvironmentVariablePut,
     LoginRequest,
     MemberCreate,
     MemberOut,
@@ -85,13 +90,19 @@ from .schemas import (
 from .state_machine import transition
 from .storage import ArtifactNotFound, ArtifactStoreError, store
 from .tasks import advance_plan_task, assert_broker_available, execute_run_task
+from .variables import (
+    plain_variables,
+    secret_metadata,
+    validate_secret_name,
+    validate_variable_name,
+)
 
 app = FastAPI(title="Enterprise TestOps Platform", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[get_settings().web_origin],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["content-type", "x-csrf-token"],
 )
 
@@ -122,8 +133,8 @@ def serialize_project(project: models.Project) -> ProjectOut:
     return ProjectOut(id=project.id, name=project.name, owner_actor=project.owner_actor, owner_user_id=project.owner_user_id, created_at=project.created_at)
 
 
-def serialize_env(env: models.Environment) -> EnvironmentOut:
-    return EnvironmentOut(id=env.id, project_id=env.project_id, name=env.name, base_url=env.base_url, variables=json.loads(env.variables_json), enabled=env.enabled, created_at=env.created_at)
+def serialize_env(db: Session, env: models.Environment) -> EnvironmentOut:
+    return EnvironmentOut(id=env.id, project_id=env.project_id, name=env.name, base_url=env.base_url, variables=plain_variables(db, env), enabled=env.enabled, created_at=env.created_at)
 
 
 def serialize_version(version: models.TestCaseVersion) -> TestCaseVersionOut:
@@ -308,6 +319,10 @@ def readyz(db: Session = Depends(get_db)) -> dict[str, str]:
     except ArtifactStoreError as exc:
         raise HTTPException(status_code=503, detail="artifact storage is unavailable") from exc
     settings = get_settings()
+    try:
+        assert_key_configured()
+    except SecretKeyUnavailable as exc:
+        raise HTTPException(status_code=503, detail="secret encryption is not configured") from exc
     if settings.execution_mode == "inline":
         return {"status": "ready", "mode": "local"}
     assert_broker_available()
@@ -370,13 +385,131 @@ def list_audit(project_id: str, db: Session = Depends(get_db), identity: Identit
 @app.post("/api/v1/projects/{project_id}/environments", response_model=EnvironmentOut, status_code=201)
 def create_environment(project_id: str, payload: EnvironmentCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> EnvironmentOut:
     require_project_admin(db, project_id, identity)
+    try:
+        for name in payload.variables:
+            validate_variable_name(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     env = models.Environment(project_id=project_id, name=payload.name, base_url=payload.base_url, variables_json=json.dumps(payload.variables), enabled=payload.enabled)
     db.add(env)
     db.flush()
+    for name, value in payload.variables.items():
+        db.add(models.EnvironmentVariable(environment_id=env.id, name=name, value=value, value_type="plain"))
     record(db, actor=identity.username, actor_user_id=identity.user_id, action="environment.created", resource_type="environment", resource_id=env.id, project_id=project_id)
     db.commit()
     db.refresh(env)
-    return serialize_env(env)
+    return serialize_env(db, env)
+
+
+def _load_environment(environment_id: str, db: Session) -> models.Environment:
+    environment = db.get(models.Environment, environment_id)
+    if environment is None:
+        raise HTTPException(status_code=404, detail="environment not found")
+    return environment
+
+
+@app.get("/api/v1/environments/{environment_id}", response_model=EnvironmentOut)
+def get_environment(environment_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> EnvironmentOut:
+    environment = _load_environment(environment_id, db)
+    require_member_read(db, environment.project_id, identity)
+    return serialize_env(db, environment)
+
+
+@app.get("/api/v1/environments/{environment_id}/variables", response_model=list[EnvironmentVariableOut])
+def list_environment_variables(environment_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> list[EnvironmentVariableOut]:
+    environment = _load_environment(environment_id, db)
+    require_member_read(db, environment.project_id, identity)
+    values = plain_variables(db, environment)
+    rows = db.query(models.EnvironmentVariable).filter(models.EnvironmentVariable.environment_id == environment.id).order_by(models.EnvironmentVariable.name).all()
+    if rows:
+        return [EnvironmentVariableOut(name=row.name, value=row.value, updated_at=row.updated_at) for row in rows if row.value_type == "plain" and row.name in values]
+    return [EnvironmentVariableOut(name=name, value=value, updated_at=environment.created_at) for name, value in sorted(values.items())]
+
+
+@app.put("/api/v1/environments/{environment_id}/variables/{name}", response_model=EnvironmentVariableOut)
+def put_environment_variable(environment_id: str, name: str, payload: EnvironmentVariablePut, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> EnvironmentVariableOut:
+    environment = _load_environment(environment_id, db)
+    require_project_admin(db, environment.project_id, identity)
+    try:
+        validate_variable_name(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    row = db.query(models.EnvironmentVariable).filter(models.EnvironmentVariable.environment_id == environment.id, models.EnvironmentVariable.name == name).first()
+    if row is None:
+        row = models.EnvironmentVariable(environment_id=environment.id, name=name, value=payload.value, value_type="plain")
+        db.add(row)
+    else:
+        row.value = payload.value
+    plain = plain_variables(db, environment)
+    plain[name] = payload.value
+    environment.variables_json = json.dumps(plain, ensure_ascii=False)
+    db.flush()
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="environment_variable.upserted", resource_type="environment_variable", resource_id=row.id, project_id=environment.project_id, metadata={"name": name})
+    db.commit()
+    db.refresh(row)
+    return EnvironmentVariableOut(name=row.name, value=row.value, updated_at=row.updated_at)
+
+
+@app.delete("/api/v1/environments/{environment_id}/variables/{name}", status_code=204)
+def delete_environment_variable(environment_id: str, name: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> Response:
+    environment = _load_environment(environment_id, db)
+    require_project_admin(db, environment.project_id, identity)
+    row = db.query(models.EnvironmentVariable).filter(models.EnvironmentVariable.environment_id == environment.id, models.EnvironmentVariable.name == name).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="environment variable not found")
+    db.delete(row)
+    db.flush()
+    remaining = {item.name: item.value for item in db.query(models.EnvironmentVariable).filter(models.EnvironmentVariable.environment_id == environment.id).order_by(models.EnvironmentVariable.name).all()}
+    environment.variables_json = json.dumps(remaining, ensure_ascii=False)
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="environment_variable.deleted", resource_type="environment_variable", resource_id=row.id, project_id=environment.project_id, metadata={"name": name})
+    db.commit()
+    return Response(status_code=204)
+
+
+@app.get("/api/v1/environments/{environment_id}/secrets", response_model=list[EnvironmentSecretOut])
+def list_environment_secrets(environment_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> list[EnvironmentSecretOut]:
+    environment = _load_environment(environment_id, db)
+    require_case_write(db, environment.project_id, identity)
+    return [EnvironmentSecretOut(name=row.name, updated_at=row.updated_at) for row in secret_metadata(db, environment.id)]
+
+
+@app.put("/api/v1/environments/{environment_id}/secrets/{name}", response_model=EnvironmentSecretOut)
+def put_environment_secret(environment_id: str, name: str, payload: EnvironmentSecretPut, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> EnvironmentSecretOut:
+    environment = _load_environment(environment_id, db)
+    require_project_admin(db, environment.project_id, identity)
+    try:
+        validate_secret_name(name)
+        ciphertext, nonce, key_version = encrypt_secret(environment.id, name, payload.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except SecretKeyUnavailable as exc:
+        raise HTTPException(status_code=503, detail="secret encryption is not configured") from exc
+    row = db.query(models.EnvironmentSecret).filter(models.EnvironmentSecret.environment_id == environment.id, models.EnvironmentSecret.name == name).first()
+    if row is None:
+        row = models.EnvironmentSecret(environment_id=environment.id, name=name, ciphertext=ciphertext, nonce=nonce, key_version=key_version)
+        db.add(row)
+    else:
+        row.ciphertext = ciphertext
+        row.nonce = nonce
+        row.key_version = key_version
+    db.flush()
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="environment_secret.upserted", resource_type="environment_secret", resource_id=row.id, project_id=environment.project_id, metadata={"name": name, "key_version": key_version})
+    db.commit()
+    db.refresh(row)
+    return EnvironmentSecretOut(name=row.name, updated_at=row.updated_at)
+
+
+@app.delete("/api/v1/environments/{environment_id}/secrets/{name}", status_code=204)
+def delete_environment_secret(environment_id: str, name: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> Response:
+    environment = _load_environment(environment_id, db)
+    require_project_admin(db, environment.project_id, identity)
+    row = db.query(models.EnvironmentSecret).filter(models.EnvironmentSecret.environment_id == environment.id, models.EnvironmentSecret.name == name).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="environment secret not found")
+    db.delete(row)
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="environment_secret.deleted", resource_type="environment_secret", resource_id=row.id, project_id=environment.project_id, metadata={"name": name})
+    db.commit()
+    return Response(status_code=204)
 
 
 @app.post("/api/v1/projects/{project_id}/test-cases", response_model=TestCaseOut, status_code=201)
@@ -385,7 +518,7 @@ def create_test_case(project_id: str, payload: TestCaseCreate, db: Session = Dep
     case = models.TestCase(project_id=project_id, name=payload.name)
     db.add(case)
     db.flush()
-    version = models.TestCaseVersion(test_case_id=case.id, version=1, payload_json=payload.payload.model_dump_json())
+    version = models.TestCaseVersion(test_case_id=case.id, version=1, schema_version=payload.schema_version, payload_json=payload.payload.model_dump_json())
     db.add(version)
     db.flush()
     record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_case.created", resource_type="test_case", resource_id=case.id, project_id=project_id)
@@ -402,7 +535,7 @@ def create_case_version(test_case_id: str, payload: TestCaseVersionCreate, db: S
         raise HTTPException(status_code=404, detail="test case not found")
     require_case_write(db, case.project_id, identity)
     latest = db.query(models.TestCaseVersion).filter(models.TestCaseVersion.test_case_id == test_case_id).order_by(models.TestCaseVersion.version.desc()).first()
-    version = models.TestCaseVersion(test_case_id=test_case_id, version=(latest.version + 1 if latest else 1), payload_json=payload.payload.model_dump_json())
+    version = models.TestCaseVersion(test_case_id=test_case_id, version=(latest.version + 1 if latest else 1), schema_version=payload.schema_version, payload_json=payload.payload.model_dump_json())
     db.add(version)
     db.flush()
     record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_case_version.created", resource_type="test_case_version", resource_id=version.id, project_id=case.project_id)
