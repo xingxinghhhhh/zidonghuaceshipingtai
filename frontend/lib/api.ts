@@ -1,18 +1,36 @@
 export const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
 export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
     ...init,
-    headers: { "content-type": "application/json", "x-actor": "local-admin", ...(init.headers ?? {}) },
+    credentials: "include",
+    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
     cache: "no-store",
   });
   const text = await response.text();
-  const body = text ? JSON.parse(text) : null;
-  if (!response.ok) throw new Error(body?.detail ?? `请求失败（${response.status}）`);
+  let body: { detail?: string } | null = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = null; }
+  if (!response.ok) {
+    if (response.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/v1/auth/")) window.location.href = "/login";
+    throw new ApiError(response.status, body?.detail ?? `请求失败（${response.status}）`);
+  }
   return body as T;
 }
 
-export type Project = { id: string; name: string; owner_actor: string };
+export async function login(username: string, password: string): Promise<User> {
+  return apiRequest<User>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+}
+
+export async function logout(): Promise<void> { await apiRequest("/api/v1/auth/logout", { method: "POST" }); }
+export async function getMe(): Promise<User> { return apiRequest<User>("/api/v1/auth/me"); }
+
+export type User = { id: string; username: string; platform_role: string | null; active: boolean; created_at: string };
+export type Project = { id: string; name: string; owner_actor: string; owner_user_id?: string | null };
 export type Environment = { id: string; name: string; base_url: string; enabled: boolean };
 export type Version = { id: string; version: number; schema_version: string; payload: Record<string, unknown> };
 export type TestCase = { id: string; name: string; versions: Version[] };

@@ -1,15 +1,33 @@
 import json
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from hashlib import sha256
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models
 from .audit import record
-from .auth import actor_from_headers, require_project
+from .auth import (
+    PROJECT_ADMIN,
+    Identity,
+    actor_from_headers,
+    clear_login_failures,
+    create_session,
+    current_identity,
+    hash_password,
+    login_allowed,
+    record_login_failure,
+    require_audit_read,
+    require_case_write,
+    require_member_read,
+    require_platform_admin,
+    require_project_admin,
+    service_token,
+    verify_password,
+)
 from .config import get_settings
 from .db import assert_database_ready, get_db, init_db
 from .execution import execute_run, register_worker
@@ -19,6 +37,10 @@ from .schemas import (
     AuditOut,
     EnvironmentCreate,
     EnvironmentOut,
+    LoginRequest,
+    MemberCreate,
+    MemberOut,
+    PlatformUserCreate,
     ProjectCreate,
     ProjectOut,
     RunCreate,
@@ -27,6 +49,7 @@ from .schemas import (
     TestCaseOut,
     TestCaseVersionCreate,
     TestCaseVersionOut,
+    UserOut,
     WorkerHeartbeat,
     WorkerRegister,
 )
@@ -38,10 +61,19 @@ app = FastAPI(title="Enterprise TestOps Platform", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[get_settings().web_origin],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["content-type", "x-actor", "x-role"],
+    allow_headers=["content-type", "x-csrf-token"],
 )
+
+
+@app.middleware("http")
+async def same_origin_for_state_changes(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        if origin and origin != get_settings().web_origin:
+            return Response(status_code=403, content='{"detail":"invalid request origin"}', media_type="application/json")
+    return await call_next(request)
 
 
 @app.on_event("startup")
@@ -51,6 +83,14 @@ def startup() -> None:
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def serialize_user(user: models.User) -> UserOut:
+    return UserOut(id=user.id, username=user.username, platform_role=user.platform_role, active=user.active, created_at=user.created_at)
+
+
+def serialize_project(project: models.Project) -> ProjectOut:
+    return ProjectOut(id=project.id, name=project.name, owner_actor=project.owner_actor, owner_user_id=project.owner_user_id, created_at=project.created_at)
 
 
 def serialize_env(env: models.Environment) -> EnvironmentOut:
@@ -72,6 +112,57 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/api/v1/auth/login", response_model=UserOut)
+def login(payload: LoginRequest, response: Response, db: Session = Depends(get_db)) -> UserOut:
+    if not login_allowed(payload.username):
+        raise HTTPException(status_code=429, detail="too many login attempts")
+    user = db.query(models.User).filter(models.User.username == payload.username).first()
+    if user is None or not user.active or not verify_password(user.password_hash, payload.password):
+        record_login_failure(payload.username)
+        raise HTTPException(status_code=401, detail="invalid username or password")
+    clear_login_failures(payload.username)
+    _session, raw_token, raw_csrf = create_session(db, user)
+    db.commit()
+    settings = get_settings()
+    response.set_cookie(settings.session_cookie_name, raw_token, max_age=settings.session_ttl_seconds, httponly=True, secure=settings.cookie_secure, samesite="lax", path="/")
+    response.set_cookie(settings.csrf_cookie_name, raw_csrf, max_age=settings.session_ttl_seconds, httponly=False, secure=settings.cookie_secure, samesite="lax", path="/")
+    return serialize_user(user)
+
+
+@app.get("/api/v1/auth/me", response_model=UserOut)
+def me(identity: Identity = Depends(current_identity), db: Session = Depends(get_db)) -> UserOut:
+    user = db.get(models.User, identity.user_id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="authentication required")
+    return serialize_user(user)
+
+
+@app.post("/api/v1/auth/logout")
+def logout(response: Response, identity: Identity = Depends(current_identity), db: Session = Depends(get_db)) -> dict[str, str]:
+    session = db.get(models.UserSession, identity.session_id)
+    if session is not None:
+        session.revoked_at = now()
+        db.commit()
+    settings = get_settings()
+    response.delete_cookie(settings.session_cookie_name, path="/")
+    response.delete_cookie(settings.csrf_cookie_name, path="/")
+    return {"status": "logged_out"}
+
+
+@app.post("/api/v1/platform/users", response_model=UserOut, status_code=201)
+def create_platform_user(payload: PlatformUserCreate, db: Session = Depends(get_db), identity: Identity = Depends(require_platform_admin)) -> UserOut:
+    del identity
+    if len(payload.password) < get_settings().password_min_length:
+        raise HTTPException(status_code=422, detail="password does not meet minimum length")
+    if db.query(models.User).filter(models.User.username == payload.username).first() is not None:
+        raise HTTPException(status_code=409, detail="username already exists")
+    user = models.User(username=payload.username, password_hash=hash_password(payload.password), platform_role=payload.platform_role, active=True)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return serialize_user(user)
+
+
 @app.get("/readyz")
 def readyz(db: Session = Depends(get_db)) -> dict[str, str]:
     assert_database_ready(db)
@@ -87,33 +178,48 @@ def readyz(db: Session = Depends(get_db)) -> dict[str, str]:
 
 
 @app.post("/api/v1/projects", response_model=ProjectOut, status_code=201)
-def create_project(payload: ProjectCreate, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> ProjectOut:
-    actor, _ = headers
-    project = models.Project(name=payload.name, owner_actor=actor)
+def create_project(payload: ProjectCreate, db: Session = Depends(get_db), identity: Identity = Depends(require_platform_admin)) -> ProjectOut:
+    project = models.Project(name=payload.name, owner_actor=identity.username, owner_user_id=identity.user_id)
     db.add(project)
     db.flush()
-    record(db, actor=actor, action="project.created", resource_type="project", resource_id=project.id, project_id=project.id)
+    db.add(models.ProjectMember(project_id=project.id, user_id=identity.user_id, role=PROJECT_ADMIN))
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="project.created", resource_type="project", resource_id=project.id, project_id=project.id)
     db.commit()
     db.refresh(project)
-    return ProjectOut(id=project.id, name=project.name, owner_actor=project.owner_actor, created_at=project.created_at)
+    return serialize_project(project)
 
 
 @app.get("/api/v1/projects/{project_id}", response_model=ProjectOut)
-def get_project(project_id: str, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> ProjectOut:
-    actor, role = headers
-    project = require_project(db, project_id, actor, role)
-    return ProjectOut(id=project.id, name=project.name, owner_actor=project.owner_actor, created_at=project.created_at)
+def get_project(project_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> ProjectOut:
+    project = require_member_read(db, project_id, identity)
+    return serialize_project(project)
+
+
+@app.post("/api/v1/projects/{project_id}/members", response_model=MemberOut)
+def upsert_member(project_id: str, payload: MemberCreate, db: Session = Depends(get_db), identity: Identity = Depends(require_platform_admin)) -> MemberOut:
+    project = require_project_admin(db, project_id, identity)
+    user = db.query(models.User).filter(models.User.username == payload.username).first()
+    if user is None or not user.active:
+        raise HTTPException(status_code=404, detail="user not found")
+    member = db.query(models.ProjectMember).filter(models.ProjectMember.project_id == project.id, models.ProjectMember.user_id == user.id).first()
+    if member is None:
+        member = models.ProjectMember(project_id=project.id, user_id=user.id, role=payload.role)
+        db.add(member)
+    else:
+        member.role = payload.role
+    db.commit()
+    return MemberOut(project_id=project.id, user_id=user.id, username=user.username, role=payload.role)
 
 
 @app.get("/api/v1/projects/{project_id}/audit", response_model=list[AuditOut])
-def list_audit(project_id: str, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> list[AuditOut]:
-    actor, role = headers
-    require_project(db, project_id, actor, role)
+def list_audit(project_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> list[AuditOut]:
+    require_audit_read(db, project_id, identity)
     events = db.query(models.AuditEvent).filter(models.AuditEvent.project_id == project_id).order_by(models.AuditEvent.created_at).all()
     return [
         AuditOut(
             id=event.id,
             actor=event.actor,
+            actor_user_id=event.actor_user_id,
             action=event.action,
             resource_type=event.resource_type,
             resource_id=event.resource_id,
@@ -125,29 +231,27 @@ def list_audit(project_id: str, db: Session = Depends(get_db), headers: tuple[st
 
 
 @app.post("/api/v1/projects/{project_id}/environments", response_model=EnvironmentOut, status_code=201)
-def create_environment(project_id: str, payload: EnvironmentCreate, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> EnvironmentOut:
-    actor, role = headers
-    require_project(db, project_id, actor, role)
+def create_environment(project_id: str, payload: EnvironmentCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> EnvironmentOut:
+    require_project_admin(db, project_id, identity)
     env = models.Environment(project_id=project_id, name=payload.name, base_url=payload.base_url, variables_json=json.dumps(payload.variables), enabled=payload.enabled)
     db.add(env)
     db.flush()
-    record(db, actor=actor, action="environment.created", resource_type="environment", resource_id=env.id, project_id=project_id)
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="environment.created", resource_type="environment", resource_id=env.id, project_id=project_id)
     db.commit()
     db.refresh(env)
     return serialize_env(env)
 
 
 @app.post("/api/v1/projects/{project_id}/test-cases", response_model=TestCaseOut, status_code=201)
-def create_test_case(project_id: str, payload: TestCaseCreate, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> TestCaseOut:
-    actor, role = headers
-    require_project(db, project_id, actor, role)
+def create_test_case(project_id: str, payload: TestCaseCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestCaseOut:
+    require_case_write(db, project_id, identity)
     case = models.TestCase(project_id=project_id, name=payload.name)
     db.add(case)
     db.flush()
     version = models.TestCaseVersion(test_case_id=case.id, version=1, payload_json=payload.payload.model_dump_json())
     db.add(version)
     db.flush()
-    record(db, actor=actor, action="test_case.created", resource_type="test_case", resource_id=case.id, project_id=project_id)
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_case.created", resource_type="test_case", resource_id=case.id, project_id=project_id)
     db.commit()
     db.refresh(case)
     db.refresh(version)
@@ -155,29 +259,27 @@ def create_test_case(project_id: str, payload: TestCaseCreate, db: Session = Dep
 
 
 @app.post("/api/v1/test-cases/{test_case_id}/versions", response_model=TestCaseVersionOut, status_code=201)
-def create_case_version(test_case_id: str, payload: TestCaseVersionCreate, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> TestCaseVersionOut:
-    actor, role = headers
+def create_case_version(test_case_id: str, payload: TestCaseVersionCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestCaseVersionOut:
     case = db.get(models.TestCase, test_case_id)
     if case is None:
         raise HTTPException(status_code=404, detail="test case not found")
-    require_project(db, case.project_id, actor, role)
+    require_case_write(db, case.project_id, identity)
     latest = db.query(models.TestCaseVersion).filter(models.TestCaseVersion.test_case_id == test_case_id).order_by(models.TestCaseVersion.version.desc()).first()
     version = models.TestCaseVersion(test_case_id=test_case_id, version=(latest.version + 1 if latest else 1), payload_json=payload.payload.model_dump_json())
     db.add(version)
     db.flush()
-    record(db, actor=actor, action="test_case_version.created", resource_type="test_case_version", resource_id=version.id, project_id=case.project_id)
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_case_version.created", resource_type="test_case_version", resource_id=version.id, project_id=case.project_id)
     db.commit()
     db.refresh(version)
     return serialize_version(version)
 
 
 @app.get("/api/v1/test-cases/{test_case_id}", response_model=TestCaseOut)
-def get_test_case(test_case_id: str, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> TestCaseOut:
-    actor, role = headers
+def get_test_case(test_case_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestCaseOut:
     case = db.get(models.TestCase, test_case_id)
     if case is None:
         raise HTTPException(status_code=404, detail="test case not found")
-    require_project(db, case.project_id, actor, role)
+    require_member_read(db, case.project_id, identity)
     versions = db.query(models.TestCaseVersion).filter(models.TestCaseVersion.test_case_id == case.id).order_by(models.TestCaseVersion.version).all()
     return TestCaseOut(id=case.id, project_id=case.project_id, name=case.name, versions=[serialize_version(v) for v in versions], created_at=case.created_at)
 
@@ -212,9 +314,9 @@ def _queue_or_execute(run: models.TestRun, attempt: models.TestAttempt, backgrou
 
 
 @app.post("/api/v1/projects/{project_id}/runs", response_model=RunOut, status_code=201)
-def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> RunOut:
-    actor, role = headers
-    require_project(db, project_id, actor, role)
+def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
+    require_case_write(db, project_id, identity)
+    requested_by = identity.username
     if get_settings().execution_mode == "celery":
         assert_broker_available()
     existing = db.query(models.TestRun).filter(models.TestRun.project_id == project_id, models.TestRun.idempotency_key == payload.idempotency_key).first()
@@ -222,7 +324,7 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
         same_request = (
             existing.environment_id == payload.environment_id
             and existing.test_case_version_id == payload.test_case_version_id
-            and existing.requested_by == payload.requested_by
+            and existing.requested_by == requested_by
             and existing.executor_kind == payload.executor_kind
             and existing.timeout_seconds == payload.timeout_seconds
         )
@@ -236,7 +338,7 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
     case = db.get(models.TestCase, version.test_case_id) if version else None
     if version is None or case is None or case.project_id != project_id:
         raise HTTPException(status_code=400, detail="test case version is invalid")
-    run = models.TestRun(project_id=project_id, environment_id=env.id, test_case_version_id=version.id, status="created", idempotency_key=payload.idempotency_key, requested_by=payload.requested_by, executor_kind=payload.executor_kind, timeout_seconds=payload.timeout_seconds)
+    run = models.TestRun(project_id=project_id, environment_id=env.id, test_case_version_id=version.id, status="created", idempotency_key=payload.idempotency_key, requested_by=requested_by, executor_kind=payload.executor_kind, timeout_seconds=payload.timeout_seconds)
     db.add(run)
     try:
         db.flush()
@@ -248,7 +350,7 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
         same_request = (
             existing.environment_id == payload.environment_id
             and existing.test_case_version_id == payload.test_case_version_id
-            and existing.requested_by == payload.requested_by
+            and existing.requested_by == requested_by
             and existing.executor_kind == payload.executor_kind
             and existing.timeout_seconds == payload.timeout_seconds
         )
@@ -258,7 +360,7 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
     attempt = models.TestAttempt(run_id=run.id, attempt_number=1, status="queued")
     db.add(attempt)
     run.status = "queued"
-    record(db, actor=actor, action="run.created", resource_type="run", resource_id=run.id, project_id=project_id, metadata={"idempotency_key": payload.idempotency_key})
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="run.created", resource_type="run", resource_id=run.id, project_id=project_id, metadata={"idempotency_key": payload.idempotency_key})
     db.commit()
     db.refresh(run)
     _queue_or_execute(run, attempt, background, db)
@@ -266,22 +368,20 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
 
 
 @app.get("/api/v1/runs/{run_id}", response_model=RunOut)
-def get_run(run_id: str, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> RunOut:
-    actor, role = headers
+def get_run(run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
     run = db.get(models.TestRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
-    require_project(db, run.project_id, actor, role)
+    require_member_read(db, run.project_id, identity)
     return serialize_run(db, run)
 
 
 @app.post("/api/v1/runs/{run_id}/cancel", response_model=RunOut)
-def cancel_run(run_id: str, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> RunOut:
-    actor, role = headers
+def cancel_run(run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
     run = db.get(models.TestRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
-    require_project(db, run.project_id, actor, role)
+    require_case_write(db, run.project_id, identity)
     if run.status in {"created", "queued", "leased", "running"}:
         run.status = "cancelled"
         run.finished_at = now()
@@ -289,18 +389,17 @@ def cancel_run(run_id: str, db: Session = Depends(get_db), headers: tuple[str, s
         if attempt:
             attempt.status = "cancelled"
             attempt.finished_at = now()
-        record(db, actor=actor, action="run.cancelled", resource_type="run", resource_id=run.id, project_id=run.project_id)
+        record(db, actor=identity.username, actor_user_id=identity.user_id, action="run.cancelled", resource_type="run", resource_id=run.id, project_id=run.project_id)
         db.commit()
     return serialize_run(db, run)
 
 
 @app.post("/api/v1/runs/{run_id}/retry", response_model=RunOut)
-def retry_run(run_id: str, background: BackgroundTasks, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> RunOut:
-    actor, role = headers
+def retry_run(run_id: str, background: BackgroundTasks, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
     run = db.get(models.TestRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
-    require_project(db, run.project_id, actor, role)
+    require_case_write(db, run.project_id, identity)
     if get_settings().execution_mode == "celery":
         assert_broker_available()
     if run.status not in {"failed", "timeout", "infra_error", "cancelled", "evidence_incomplete"}:
@@ -310,7 +409,7 @@ def retry_run(run_id: str, background: BackgroundTasks, db: Session = Depends(ge
     db.add(attempt)
     run.status = "queued"
     run.finished_at = None
-    record(db, actor=actor, action="run.retried", resource_type="run", resource_id=run.id, project_id=run.project_id)
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="run.retried", resource_type="run", resource_id=run.id, project_id=run.project_id)
     db.commit()
     db.refresh(run)
     _queue_or_execute(run, attempt, background, db)
@@ -318,12 +417,11 @@ def retry_run(run_id: str, background: BackgroundTasks, db: Session = Depends(ge
 
 
 @app.get("/api/v1/runs/{run_id}/artifacts", response_model=list[ArtifactOut])
-def list_artifacts(run_id: str, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> list[ArtifactOut]:
-    actor, role = headers
+def list_artifacts(run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> list[ArtifactOut]:
     run = db.get(models.TestRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
-    require_project(db, run.project_id, actor, role)
+    require_member_read(db, run.project_id, identity)
     attempts = db.query(models.TestAttempt).filter(models.TestAttempt.run_id == run.id).all()
     artifacts = [a for attempt in attempts for a in db.query(models.Artifact).filter(models.Artifact.attempt_id == attempt.id).all()]
     if any(not store.verify(a.object_key, a.sha256, a.byte_size) for a in artifacts):
@@ -332,8 +430,7 @@ def list_artifacts(run_id: str, db: Session = Depends(get_db), headers: tuple[st
 
 
 @app.get("/api/v1/artifacts/{artifact_id}/download")
-def download_artifact(artifact_id: str, db: Session = Depends(get_db), headers: tuple[str, str] = Depends(actor_from_headers)) -> Response:
-    actor, role = headers
+def download_artifact(artifact_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> Response:
     artifact = db.get(models.Artifact, artifact_id)
     if artifact is None:
         raise HTTPException(status_code=404, detail="artifact not found")
@@ -341,7 +438,7 @@ def download_artifact(artifact_id: str, db: Session = Depends(get_db), headers: 
     run = db.get(models.TestRun, attempt.run_id) if attempt is not None else None
     if run is None:
         raise HTTPException(status_code=404, detail="artifact not found")
-    require_project(db, run.project_id, actor, role)
+    require_member_read(db, run.project_id, identity)
     try:
         content = store.get(artifact.object_key)
     except ArtifactNotFound as exc:
@@ -355,18 +452,18 @@ def download_artifact(artifact_id: str, db: Session = Depends(get_db), headers: 
 
 
 @app.post("/api/v1/ci/projects/{project_id}/runs", response_model=RunOut, status_code=201)
-def ci_run(project_id: str, payload: RunCreate, background: BackgroundTasks, db: Session = Depends(get_db), x_actor: str | None = Header(default="ci")) -> RunOut:
-    return create_run(project_id, payload, background, db, (x_actor or "ci", "project_admin"))
+def ci_run(project_id: str, payload: RunCreate, background: BackgroundTasks, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
+    return create_run(project_id, payload, background, db, identity)
 
 
 @app.post("/api/v1/workers/register")
-def register_worker_endpoint(payload: WorkerRegister, db: Session = Depends(get_db)) -> dict[str, object]:
+def register_worker_endpoint(payload: WorkerRegister, db: Session = Depends(get_db), _: None = Depends(service_token)) -> dict[str, object]:
     worker = register_worker(db, payload.worker_id, payload.protocol_version, payload.capabilities)
     return {"worker_id": worker.worker_id, "status": worker.status, "protocol_version": worker.protocol_version}
 
 
 @app.post("/api/v1/workers/heartbeat")
-def heartbeat(payload: WorkerHeartbeat, db: Session = Depends(get_db)) -> dict[str, str]:
+def heartbeat(payload: WorkerHeartbeat, db: Session = Depends(get_db), _: None = Depends(service_token)) -> dict[str, str]:
     worker = db.query(models.WorkerRecord).filter(models.WorkerRecord.worker_id == payload.worker_id).first()
     if worker is None:
         raise HTTPException(status_code=404, detail="worker not registered")

@@ -81,10 +81,10 @@ def test_cross_project_run_and_artifact_access_is_rejected() -> None:
         json={"environment_id": environment["id"], "test_case_version_id": version_id, "idempotency_key": "a"},
         headers={"x-actor": "alice"},
     ).json()
-    other = client.post("/api/v1/projects", json={"name": "other"}, headers={"x-actor": "bob"}).json()
+    other = client.post("/api/v1/projects", json={"name": "other"}, headers={"x-actor": "alice"}).json()
     assert client.get(f"/api/v1/runs/{run['id']}", headers={"x-actor": "bob"}).status_code == 403
     assert client.get(f"/api/v1/runs/{run['id']}/artifacts", headers={"x-actor": "bob"}).status_code == 403
-    assert client.get(f"/api/v1/projects/{other['id']}", headers={"x-actor": "alice"}).status_code == 403
+    assert client.get(f"/api/v1/projects/{other['id']}", headers={"x-actor": "bob"}).status_code == 403
     assert client.get(f"/api/v1/projects/{project['id']}/audit", headers={"x-actor": "bob"}).status_code == 403
 
 

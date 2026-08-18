@@ -9,6 +9,7 @@ def record(
     db: Session,
     *,
     actor: str,
+    actor_user_id: str | None = None,
     action: str,
     resource_type: str,
     resource_id: str,
@@ -18,6 +19,7 @@ def record(
     db.add(
         AuditEvent(
             actor=actor,
+            actor_user_id=actor_user_id,
             action=action,
             resource_type=resource_type,
             resource_id=resource_id,

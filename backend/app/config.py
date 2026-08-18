@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     api_base_url: str = "http://localhost:8000"
     web_origin: str = "http://localhost:3000"
     fixture_base_url: str = "http://localhost:8010"
+    session_cookie_name: str = "testops_session"
+    csrf_cookie_name: str = "testops_csrf"
+    session_ttl_seconds: int = 28_800
+    cookie_secure: bool = False
+    password_min_length: int = 12
+    auth_rate_limit_attempts: int = 10
+    auth_rate_limit_window_seconds: int = 300
+    worker_service_token: str = "worker-dev-only"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

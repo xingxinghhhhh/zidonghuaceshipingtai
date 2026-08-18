@@ -19,7 +19,39 @@ class ProjectOut(StrictModel):
     id: str
     name: str
     owner_actor: str
+    owner_user_id: str | None = None
     created_at: datetime
+
+
+class LoginRequest(StrictModel):
+    username: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=1, max_length=512)
+
+
+class UserOut(StrictModel):
+    id: str
+    username: str
+    platform_role: str | None
+    active: bool
+    created_at: datetime
+
+
+class MemberCreate(StrictModel):
+    username: str = Field(min_length=1, max_length=120)
+    role: Literal["project_admin", "tester", "viewer"]
+
+
+class MemberOut(StrictModel):
+    project_id: str
+    user_id: str
+    username: str
+    role: Literal["project_admin", "tester", "viewer"]
+
+
+class PlatformUserCreate(StrictModel):
+    username: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=12, max_length=512)
+    platform_role: Literal["platform_admin"] | None = None
 
 
 class EnvironmentCreate(StrictModel):
@@ -138,6 +170,7 @@ class ArtifactOut(StrictModel):
 class AuditOut(StrictModel):
     id: str
     actor: str
+    actor_user_id: str | None = None
     action: str
     resource_type: str
     resource_id: str

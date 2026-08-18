@@ -13,7 +13,7 @@ export default function RunsPage() {
   useEffect(() => { if (run && terminal.has(run.status)) void loadArtifacts(run.id); }, [run?.status, run?.id]);
 
   async function loadArtifacts(runId: string) {
-    try { const loaded = await apiRequest<Artifact[]>(`/api/v1/runs/${runId}/artifacts`); setArtifacts(loaded); const logArtifact = loaded.find((item) => item.kind === "execution.log"); if (logArtifact) { const response = await fetch(`${apiBase}/api/v1/artifacts/${logArtifact.id}/download`, { headers: { "x-actor": "local-admin" }, cache: "no-store" }); setLog(await response.text()); } }
+    try { const loaded = await apiRequest<Artifact[]>(`/api/v1/runs/${runId}/artifacts`); setArtifacts(loaded); const logArtifact = loaded.find((item) => item.kind === "execution.log"); if (logArtifact) { const response = await fetch(`${apiBase}/api/v1/artifacts/${logArtifact.id}/download`, { credentials: "include", cache: "no-store" }); setLog(await response.text()); } }
     catch (error) { setMessage(error instanceof Error ? error.message : "报告读取失败"); }
   }
 
@@ -25,7 +25,7 @@ export default function RunsPage() {
   }
 
   async function mutateRun(action: "cancel" | "retry") { if (!run) return; setBusy(true); try { setRun(await apiRequest<Run>(`/api/v1/runs/${run.id}/${action}`, { method: "POST" })); setMessage(action === "cancel" ? "取消请求已提交。" : "重跑任务已提交。"); } catch (error) { setMessage(error instanceof Error ? error.message : "操作失败"); } finally { setBusy(false); } }
-  async function download(artifact: Artifact) { const response = await fetch(`${apiBase}/api/v1/artifacts/${artifact.id}/download`, { headers: { "x-actor": "local-admin" } }); if (!response.ok) { setMessage(`证据下载失败：${response.status}`); return; } const url = URL.createObjectURL(await response.blob()); const anchor = document.createElement("a"); anchor.href = url; anchor.download = artifact.kind; anchor.click(); URL.revokeObjectURL(url); }
+  async function download(artifact: Artifact) { const response = await fetch(`${apiBase}/api/v1/artifacts/${artifact.id}/download`, { credentials: "include" }); if (!response.ok) { setMessage(`证据下载失败：${response.status}`); return; } const url = URL.createObjectURL(await response.blob()); const anchor = document.createElement("a"); anchor.href = url; anchor.download = artifact.kind; anchor.click(); URL.revokeObjectURL(url); }
 
   const canCancel = !!run && ["queued", "leased", "running"].includes(run.status);
   const canRetry = !!run && ["failed", "timeout", "infra_error", "cancelled", "evidence_incomplete"].includes(run.status);
