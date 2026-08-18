@@ -1,7 +1,9 @@
 import json
+import secrets
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from hashlib import sha256
+from typing import cast
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,8 +14,10 @@ from . import models
 from .audit import record
 from .auth import (
     PROJECT_ADMIN,
+    CIIdentity,
     Identity,
     actor_from_headers,
+    ci_token,
     clear_login_failures,
     create_session,
     current_identity,
@@ -22,6 +26,7 @@ from .auth import (
     record_login_failure,
     require_audit_read,
     require_case_write,
+    require_ci_scope,
     require_member_read,
     require_platform_admin,
     require_project_admin,
@@ -35,6 +40,10 @@ from .schemas import (
     ArtifactOut,
     AttemptOut,
     AuditOut,
+    CIRunCreate,
+    CITokenCreate,
+    CITokenCreated,
+    CITokenOut,
     EnvironmentCreate,
     EnvironmentOut,
     LoginRequest,
@@ -43,6 +52,7 @@ from .schemas import (
     PlatformUserCreate,
     ProjectCreate,
     ProjectOut,
+    QualityGateOut,
     RunCreate,
     RunOut,
     TestCaseCreate,
@@ -104,7 +114,25 @@ def serialize_version(version: models.TestCaseVersion) -> TestCaseVersionOut:
 def serialize_run(db: Session, run: models.TestRun) -> RunOut:
     attempts = db.query(models.TestAttempt).filter(models.TestAttempt.run_id == run.id).order_by(models.TestAttempt.attempt_number).all()
     artifacts = [artifact for attempt in attempts for artifact in db.query(models.Artifact).filter(models.Artifact.attempt_id == attempt.id).all()]
-    return RunOut(id=run.id, project_id=run.project_id, environment_id=run.environment_id, test_case_version_id=run.test_case_version_id, status=run.status, idempotency_key=run.idempotency_key, requested_by=run.requested_by, executor_kind=run.executor_kind, timeout_seconds=run.timeout_seconds, created_at=run.created_at, updated_at=run.updated_at, finished_at=run.finished_at, attempts=[AttemptOut(id=a.id, attempt_number=a.attempt_number, status=a.status, worker_id=a.worker_id, lease_id=a.lease_id, leased_at=a.leased_at, heartbeat_at=a.heartbeat_at, error_code=a.error_code, started_at=a.started_at, finished_at=a.finished_at) for a in attempts], artifacts=[ArtifactOut(id=a.id, kind=a.kind, object_key=a.object_key, sha256=a.sha256, byte_size=a.byte_size, content_type=a.content_type, created_at=a.created_at) for a in artifacts])
+    return RunOut(id=run.id, project_id=run.project_id, environment_id=run.environment_id, test_case_version_id=run.test_case_version_id, status=run.status, idempotency_key=run.idempotency_key, requested_by=run.requested_by, executor_kind=run.executor_kind, timeout_seconds=run.timeout_seconds, source=run.source, ref=run.ref, commit=run.commit, created_at=run.created_at, updated_at=run.updated_at, finished_at=run.finished_at, attempts=[AttemptOut(id=a.id, attempt_number=a.attempt_number, status=a.status, worker_id=a.worker_id, lease_id=a.lease_id, leased_at=a.leased_at, heartbeat_at=a.heartbeat_at, error_code=a.error_code, started_at=a.started_at, finished_at=a.finished_at) for a in attempts], artifacts=[ArtifactOut(id=a.id, kind=a.kind, object_key=a.object_key, sha256=a.sha256, byte_size=a.byte_size, content_type=a.content_type, created_at=a.created_at) for a in artifacts])
+
+
+def serialize_ci_token(token: models.CIServiceToken, *, plaintext: str | None = None) -> CITokenOut | CITokenCreated:
+    common = {"id": token.id, "project_id": token.project_id, "name": token.name, "scopes": json.loads(token.scopes_json), "expires_at": token.expires_at, "revoked_at": token.revoked_at, "created_by_user_id": token.created_by_user_id, "created_at": token.created_at, "last_used_at": token.last_used_at}
+    if plaintext is None:
+        return CITokenOut(**common)
+    return CITokenCreated(**common, token=plaintext)
+
+
+def quality_gate(db: Session, run: models.TestRun) -> QualityGateOut:
+    latest = db.query(models.TestAttempt).filter(models.TestAttempt.run_id == run.id).order_by(models.TestAttempt.attempt_number.desc()).first()
+    error_code = latest.error_code if latest is not None else None
+    if run.status in {"created", "queued", "leased", "running", "finalizing"}:
+        return QualityGateOut(run_id=run.id, run_status=run.status, status="pending", reason="run_in_progress")
+    if run.status == "passed":
+        return QualityGateOut(run_id=run.id, run_status=run.status, status="passed", reason="passed")
+    reasons = {"failed": "assertion_failed", "timeout": "timeout", "infra_error": "infra_error", "evidence_incomplete": "evidence_incomplete", "cancelled": "cancelled"}
+    return QualityGateOut(run_id=run.id, run_status=run.status, status="failed", reason=reasons.get(run.status, error_code or "run_failed"))
 
 
 @app.get("/healthz")
@@ -316,7 +344,27 @@ def _queue_or_execute(run: models.TestRun, attempt: models.TestAttempt, backgrou
 @app.post("/api/v1/projects/{project_id}/runs", response_model=RunOut, status_code=201)
 def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
     require_case_write(db, project_id, identity)
-    requested_by = identity.username
+    return _create_run(
+        project_id,
+        payload,
+        background,
+        db,
+        requested_by=identity.username,
+        audit_actor=identity.username,
+        audit_actor_user_id=identity.user_id,
+    )
+
+
+def _create_run(
+    project_id: str,
+    payload: RunCreate | CIRunCreate,
+    background: BackgroundTasks,
+    db: Session,
+    *,
+    requested_by: str,
+    audit_actor: str,
+    audit_actor_user_id: str | None,
+) -> RunOut:
     if get_settings().execution_mode == "celery":
         assert_broker_available()
     existing = db.query(models.TestRun).filter(models.TestRun.project_id == project_id, models.TestRun.idempotency_key == payload.idempotency_key).first()
@@ -324,9 +372,11 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
         same_request = (
             existing.environment_id == payload.environment_id
             and existing.test_case_version_id == payload.test_case_version_id
-            and existing.requested_by == requested_by
             and existing.executor_kind == payload.executor_kind
             and existing.timeout_seconds == payload.timeout_seconds
+            and existing.source == getattr(payload, "source", None)
+            and existing.ref == getattr(payload, "ref", None)
+            and existing.commit == getattr(payload, "commit", None)
         )
         if not same_request:
             raise HTTPException(status_code=409, detail="idempotency key is already bound to a different request")
@@ -338,7 +388,7 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
     case = db.get(models.TestCase, version.test_case_id) if version else None
     if version is None or case is None or case.project_id != project_id:
         raise HTTPException(status_code=400, detail="test case version is invalid")
-    run = models.TestRun(project_id=project_id, environment_id=env.id, test_case_version_id=version.id, status="created", idempotency_key=payload.idempotency_key, requested_by=requested_by, executor_kind=payload.executor_kind, timeout_seconds=payload.timeout_seconds)
+    run = models.TestRun(project_id=project_id, environment_id=env.id, test_case_version_id=version.id, status="created", idempotency_key=payload.idempotency_key, requested_by=requested_by, executor_kind=payload.executor_kind, timeout_seconds=payload.timeout_seconds, source=getattr(payload, "source", None), ref=getattr(payload, "ref", None), commit=getattr(payload, "commit", None))
     db.add(run)
     try:
         db.flush()
@@ -350,9 +400,11 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
         same_request = (
             existing.environment_id == payload.environment_id
             and existing.test_case_version_id == payload.test_case_version_id
-            and existing.requested_by == requested_by
             and existing.executor_kind == payload.executor_kind
             and existing.timeout_seconds == payload.timeout_seconds
+            and existing.source == getattr(payload, "source", None)
+            and existing.ref == getattr(payload, "ref", None)
+            and existing.commit == getattr(payload, "commit", None)
         )
         if not same_request:
             raise HTTPException(status_code=409, detail="idempotency key is already bound to a different request")
@@ -360,7 +412,7 @@ def create_run(project_id: str, payload: RunCreate, background: BackgroundTasks,
     attempt = models.TestAttempt(run_id=run.id, attempt_number=1, status="queued")
     db.add(attempt)
     run.status = "queued"
-    record(db, actor=identity.username, actor_user_id=identity.user_id, action="run.created", resource_type="run", resource_id=run.id, project_id=project_id, metadata={"idempotency_key": payload.idempotency_key})
+    record(db, actor=audit_actor, actor_user_id=audit_actor_user_id, action="run.created", resource_type="run", resource_id=run.id, project_id=project_id, metadata={"idempotency_key": payload.idempotency_key, "source": getattr(payload, "source", None), "ref": getattr(payload, "ref", None), "commit": getattr(payload, "commit", None)})
     db.commit()
     db.refresh(run)
     _queue_or_execute(run, attempt, background, db)
@@ -451,9 +503,78 @@ def download_artifact(artifact_id: str, db: Session = Depends(get_db), identity:
     return Response(content=content, media_type=artifact.content_type, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+@app.post("/api/v1/projects/{project_id}/ci-tokens", response_model=CITokenCreated, status_code=201)
+def create_ci_token(project_id: str, payload: CITokenCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> CITokenCreated:
+    require_project_admin(db, project_id, identity)
+    expires_at = payload.expires_at.replace(tzinfo=timezone.utc) if payload.expires_at is not None and payload.expires_at.tzinfo is None else payload.expires_at
+    if expires_at is not None and expires_at <= now():
+        raise HTTPException(status_code=422, detail="expires_at must be in the future")
+    plaintext = f"tst_ci_{secrets.token_urlsafe(32)}"
+    token = models.CIServiceToken(project_id=project_id, name=payload.name, token_hash=sha256(plaintext.encode("utf-8")).hexdigest(), scopes_json=json.dumps(payload.scopes), expires_at=expires_at, created_by_user_id=identity.user_id)
+    db.add(token)
+    db.flush()
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="ci_token.created", resource_type="ci_token", resource_id=token.id, project_id=project_id, metadata={"name": token.name, "scopes": payload.scopes, "expires_at": expires_at.isoformat() if expires_at else None})
+    db.commit()
+    db.refresh(token)
+    return cast(CITokenCreated, serialize_ci_token(token, plaintext=plaintext))
+
+
+@app.get("/api/v1/projects/{project_id}/ci-tokens", response_model=list[CITokenOut])
+def list_ci_tokens(project_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> list[CITokenOut]:
+    require_project_admin(db, project_id, identity)
+    tokens = db.query(models.CIServiceToken).filter(models.CIServiceToken.project_id == project_id).order_by(models.CIServiceToken.created_at).all()
+    return [serialize_ci_token(token) for token in tokens]
+
+
+@app.post("/api/v1/projects/{project_id}/ci-tokens/{token_id}/revoke", response_model=CITokenOut)
+def revoke_ci_token(project_id: str, token_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> CITokenOut:
+    require_project_admin(db, project_id, identity)
+    token = db.get(models.CIServiceToken, token_id)
+    if token is None or token.project_id != project_id:
+        raise HTTPException(status_code=404, detail="CI token not found")
+    if token.revoked_at is None:
+        token.revoked_at = now()
+        record(db, actor=identity.username, actor_user_id=identity.user_id, action="ci_token.revoked", resource_type="ci_token", resource_id=token.id, project_id=project_id, metadata={"name": token.name})
+        db.commit()
+        db.refresh(token)
+    return serialize_ci_token(token)
+
+
 @app.post("/api/v1/ci/projects/{project_id}/runs", response_model=RunOut, status_code=201)
-def ci_run(project_id: str, payload: RunCreate, background: BackgroundTasks, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
-    return create_run(project_id, payload, background, db, identity)
+def ci_run(project_id: str, payload: CIRunCreate, background: BackgroundTasks, db: Session = Depends(get_db), token: CIIdentity = Depends(ci_token)) -> RunOut:
+    require_ci_scope(token, "run:submit")
+    run = _create_run(project_id, payload, background, db, requested_by=f"ci:{token.token_id}", audit_actor=f"ci:{token.token_id}", audit_actor_user_id=None)
+    record(db, actor=f"ci:{token.token_id}", action="ci_run.submitted", resource_type="run", resource_id=run.id, project_id=project_id, metadata={"idempotency_key": payload.idempotency_key})
+    db.commit()
+    return run
+
+
+def _ci_run_for_token(run_id: str, db: Session, token: CIIdentity) -> models.TestRun:
+    run = db.get(models.TestRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    if run.project_id != token.project_id:
+        raise HTTPException(status_code=403, detail="permission denied")
+    return run
+
+
+@app.get("/api/v1/ci/runs/{run_id}", response_model=RunOut)
+def ci_get_run(run_id: str, db: Session = Depends(get_db), token: CIIdentity = Depends(ci_token)) -> RunOut:
+    require_ci_scope(token, "run:read")
+    run = _ci_run_for_token(run_id, db, token)
+    record(db, actor=f"ci:{token.token_id}", action="ci_run.read", resource_type="run", resource_id=run.id, project_id=run.project_id)
+    db.commit()
+    return serialize_run(db, run)
+
+
+@app.get("/api/v1/ci/runs/{run_id}/quality-gate", response_model=QualityGateOut)
+def ci_quality_gate(run_id: str, db: Session = Depends(get_db), token: CIIdentity = Depends(ci_token)) -> QualityGateOut:
+    require_ci_scope(token, "run:read")
+    run = _ci_run_for_token(run_id, db, token)
+    gate = quality_gate(db, run)
+    record(db, actor=f"ci:{token.token_id}", action="ci_quality_gate.read", resource_type="run", resource_id=run.id, project_id=run.project_id, metadata={"status": gate.status, "reason": gate.reason})
+    db.commit()
+    return gate
 
 
 @app.post("/api/v1/workers/register")

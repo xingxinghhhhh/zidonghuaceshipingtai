@@ -144,6 +144,64 @@ class RunCreate(StrictModel):
     executor_kind: Literal["api"] = "api"
 
 
+CI_SCOPE_VALUES = Literal["run:submit", "run:read"]
+
+
+class CITokenCreate(StrictModel):
+    name: str = Field(min_length=1, max_length=120)
+    scopes: list[CI_SCOPE_VALUES] = Field(default=["run:submit", "run:read"], min_length=1)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def normalize_scopes(self) -> "CITokenCreate":
+        if len(set(self.scopes)) != len(self.scopes):
+            raise ValueError("scopes must be unique")
+        self.scopes = sorted(self.scopes)
+        return self
+
+
+class CITokenOut(StrictModel):
+    id: str
+    project_id: str
+    name: str
+    scopes: list[CI_SCOPE_VALUES]
+    expires_at: datetime | None
+    revoked_at: datetime | None
+    created_by_user_id: str
+    created_at: datetime
+    last_used_at: datetime | None
+
+
+class CITokenCreated(CITokenOut):
+    token: str
+
+
+class CIRunCreate(StrictModel):
+    environment_id: str
+    test_case_version_id: str
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    timeout_seconds: int = Field(default=30, ge=1, le=300)
+    executor_kind: Literal["api"] = "api"
+    source: str | None = Field(default=None, min_length=1, max_length=200)
+    ref: str | None = Field(default=None, min_length=1, max_length=200)
+    commit: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def reject_sensitive_ci_metadata(self) -> "CIRunCreate":
+        values = (self.idempotency_key, self.source, self.ref, self.commit)
+        normalized = " ".join(value.lower() for value in values if value is not None)
+        if any(marker in normalized for marker in ("tst_ci_", "bearer ", "password", "secret", "token=")):
+            raise ValueError("CI metadata must not contain credentials")
+        return self
+
+
+class QualityGateOut(StrictModel):
+    run_id: str
+    run_status: str
+    status: Literal["pending", "passed", "failed"]
+    reason: str
+
+
 class AttemptOut(StrictModel):
     id: str
     attempt_number: int
@@ -188,6 +246,9 @@ class RunOut(StrictModel):
     requested_by: str
     executor_kind: str
     timeout_seconds: int
+    source: str | None
+    ref: str | None
+    commit: str | None
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None

@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Enterprise TestOps Platform N1
+  title: Enterprise TestOps Platform N3
   version: 0.1.0
 servers:
   - url: http://localhost:8000
@@ -26,4 +26,37 @@ paths:
   /api/v1/runs/{run_id}/artifacts:
     get: {responses: {"200": {description: artifacts}}}
   /api/v1/ci/projects/{project_id}/runs:
-    post: {responses: {"201": {description: queued}}}
+    post:
+      responses:
+        "201": {description: queued}
+        "401": {description: CI token required or inactive}
+        "403": {description: project or scope forbidden}
+        "409": {description: idempotency conflict}
+  /api/v1/projects/{project_id}/ci-tokens:
+    get:
+      responses:
+        "200": {description: token metadata without plaintext}
+        "401": {description: authentication required}
+        "403": {description: project administrator required}
+    post:
+      responses:
+        "201": {description: created with one-time plaintext token}
+        "401": {description: authentication required}
+        "403": {description: project administrator required}
+  /api/v1/projects/{project_id}/ci-tokens/{token_id}/revoke:
+    post:
+      responses:
+        "200": {description: revoked token metadata}
+        "404": {description: token not found}
+  /api/v1/ci/runs/{run_id}:
+    get:
+      responses:
+        "200": {description: CI run state}
+        "401": {description: CI token required or inactive}
+        "403": {description: project or scope forbidden}
+  /api/v1/ci/runs/{run_id}/quality-gate:
+    get:
+      responses:
+        "200": {description: deterministic quality gate}
+        "401": {description: CI token required or inactive}
+        "403": {description: project or scope forbidden}

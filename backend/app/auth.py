@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import time
 from dataclasses import dataclass
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .db import get_db
-from .models import Project, ProjectMember, User, UserSession
+from .models import CIServiceToken, Project, ProjectMember, User, UserSession
 
 PLATFORM_ADMIN = "platform_admin"
 PROJECT_ADMIN = "project_admin"
@@ -37,6 +38,14 @@ class Identity:
     @property
     def is_platform_admin(self) -> bool:
         return self.platform_role == PLATFORM_ADMIN
+
+
+@dataclass(frozen=True)
+class CIIdentity:
+    token_id: str
+    project_id: str
+    name: str
+    scopes: frozenset[str]
 
 
 def _unauthorized() -> HTTPException:
@@ -216,3 +225,29 @@ def service_token(
     expected = get_settings().worker_service_token
     if not expected or authorization != f"Bearer {expected}":
         raise HTTPException(status_code=401, detail="service authentication required")
+
+
+def ci_token(
+    project_id: str | None = None,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> CIIdentity:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise _unauthorized()
+    raw_token = authorization[7:].strip()
+    if not raw_token:
+        raise _unauthorized()
+    token = db.scalar(select(CIServiceToken).where(CIServiceToken.token_hash == _digest(raw_token)))
+    if token is None or token.revoked_at is not None or (token.expires_at is not None and _aware(token.expires_at) <= _utcnow()):
+        raise _unauthorized()
+    if project_id is not None and token.project_id != project_id:
+        raise _forbidden()
+    token.last_used_at = _utcnow()
+    db.commit()
+    return CIIdentity(token_id=token.id, project_id=token.project_id, name=token.name, scopes=frozenset(json.loads(token.scopes_json)))
+
+
+def require_ci_scope(identity: CIIdentity, scope: str) -> CIIdentity:
+    if scope not in identity.scopes:
+        raise _forbidden()
+    return identity

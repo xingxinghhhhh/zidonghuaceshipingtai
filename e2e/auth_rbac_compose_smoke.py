@@ -5,7 +5,6 @@ import time
 
 import httpx
 
-
 BASE = os.getenv("TESTOPS_API_BASE", "http://localhost:8000")
 ADMIN_PASSWORD = os.environ["TESTOPS_ADMIN_PASSWORD"]
 VIEWER_PASSWORD = "n2-viewer-password-123"
