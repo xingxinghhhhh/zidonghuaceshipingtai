@@ -36,3 +36,5 @@ export type Version = { id: string; version: number; schema_version: string; pay
 export type TestCase = { id: string; name: string; versions: Version[] };
 export type Artifact = { id: string; kind: string; object_key: string; sha256: string; byte_size: number; content_type: string };
 export type Run = { id: string; status: string; attempts: Array<{ id: string; attempt_number: number; status: string; error_code?: string | null }>; artifacts: Artifact[] };
+export type PlanRunItem = { id: string; ordinal: number; test_case_version_id: string; status: string; test_run_id: string | null; error_code: string | null; run?: Run | null };
+export type PlanRun = { id: string; project_id: string; plan_version_id: string; environment_id: string; status: string; items: PlanRunItem[]; created_at: string; finished_at: string | null };

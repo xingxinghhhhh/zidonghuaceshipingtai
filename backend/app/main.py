@@ -36,10 +36,20 @@ from .auth import (
 from .config import get_settings
 from .db import assert_database_ready, get_db, init_db
 from .execution import execute_run, register_worker
+from .plans import (
+    CHILD_TERMINAL_STATES,
+    plan_content_hash,
+    plan_quality_gate,
+    run_plan_inline,
+    serialize_plan,
+    serialize_plan_run,
+    serialize_plan_version,
+)
 from .schemas import (
     ArtifactOut,
     AttemptOut,
     AuditOut,
+    CIPlanRunCreate,
     CIRunCreate,
     CITokenCreate,
     CITokenCreated,
@@ -49,6 +59,11 @@ from .schemas import (
     LoginRequest,
     MemberCreate,
     MemberOut,
+    PlanItemCreate,
+    PlanItemOut,
+    PlanQualityGateOut,
+    PlanRunCreate,
+    PlanRunOut,
     PlatformUserCreate,
     ProjectCreate,
     ProjectOut,
@@ -59,13 +74,17 @@ from .schemas import (
     TestCaseOut,
     TestCaseVersionCreate,
     TestCaseVersionOut,
+    TestPlanCreate,
+    TestPlanOut,
+    TestPlanVersionCreate,
+    TestPlanVersionOut,
     UserOut,
     WorkerHeartbeat,
     WorkerRegister,
 )
 from .state_machine import transition
 from .storage import ArtifactNotFound, ArtifactStoreError, store
-from .tasks import assert_broker_available, execute_run_task
+from .tasks import advance_plan_task, assert_broker_available, execute_run_task
 
 app = FastAPI(title="Enterprise TestOps Platform", version="0.1.0")
 app.add_middleware(
@@ -133,6 +152,96 @@ def quality_gate(db: Session, run: models.TestRun) -> QualityGateOut:
         return QualityGateOut(run_id=run.id, run_status=run.status, status="passed", reason="passed")
     reasons = {"failed": "assertion_failed", "timeout": "timeout", "infra_error": "infra_error", "evidence_incomplete": "evidence_incomplete", "cancelled": "cancelled"}
     return QualityGateOut(run_id=run.id, run_status=run.status, status="failed", reason=reasons.get(run.status, error_code or "run_failed"))
+
+
+def _plan_version_project(db: Session, version_id: str) -> tuple[models.TestPlanVersion, models.TestPlan]:
+    version = db.get(models.TestPlanVersion, version_id)
+    plan = db.get(models.TestPlan, version.test_plan_id) if version is not None else None
+    if version is None or plan is None:
+        raise HTTPException(status_code=404, detail="test plan version not found")
+    return version, plan
+
+
+def _plan_request_matches(plan_run: models.PlanRun, payload: PlanRunCreate | CIPlanRunCreate) -> bool:
+    return (
+        plan_run.environment_id == payload.environment_id
+        and plan_run.plan_version_id == payload.plan_version_id
+        and plan_run.executor_kind == "api"
+        and plan_run.source == getattr(payload, "source", None)
+        and plan_run.ref == getattr(payload, "ref", None)
+        and plan_run.commit == getattr(payload, "commit", None)
+    )
+
+
+def _create_plan_run(
+    project_id: str,
+    payload: PlanRunCreate | CIPlanRunCreate,
+    background: BackgroundTasks,
+    db: Session,
+    *,
+    requested_by: str,
+    requested_by_user_id: str | None,
+    audit_actor: str,
+    audit_actor_user_id: str | None,
+) -> PlanRunOut:
+    if get_settings().execution_mode == "celery":
+        assert_broker_available()
+    version, plan = _plan_version_project(db, payload.plan_version_id)
+    if plan.project_id != project_id:
+        raise HTTPException(status_code=403, detail="permission denied")
+    if version.status != "published":
+        raise HTTPException(status_code=409, detail="plan version is unpublished")
+    env = db.get(models.Environment, payload.environment_id)
+    if env is not None and env.project_id != project_id:
+        raise HTTPException(status_code=403, detail="permission denied")
+    if env is None or not env.enabled:
+        raise HTTPException(status_code=400, detail="environment is missing or disabled")
+    existing = db.query(models.PlanRun).filter(models.PlanRun.project_id == project_id, models.PlanRun.idempotency_key == payload.idempotency_key).first()
+    if existing is not None:
+        if not _plan_request_matches(existing, payload):
+            raise HTTPException(status_code=409, detail="idempotency key is already bound to a different plan request")
+        return serialize_plan_run(db, existing, serialize_run)
+    plan_run = models.PlanRun(
+        project_id=project_id,
+        plan_version_id=version.id,
+        environment_id=env.id,
+        status="queued",
+        idempotency_key=payload.idempotency_key,
+        requested_by=requested_by,
+        requested_by_user_id=requested_by_user_id,
+        executor_kind="api",
+        source=getattr(payload, "source", None),
+        ref=getattr(payload, "ref", None),
+        commit=getattr(payload, "commit", None),
+    )
+    db.add(plan_run)
+    db.flush()
+    items = db.query(models.PlanItem).filter(models.PlanItem.plan_version_id == version.id).order_by(models.PlanItem.ordinal).all()
+    for item in items:
+        db.add(models.PlanRunItem(plan_run_id=plan_run.id, plan_item_id=item.id, status="pending"))
+    record(
+        db,
+        actor=audit_actor,
+        actor_user_id=audit_actor_user_id,
+        action="plan_run.created",
+        resource_type="plan_run",
+        resource_id=plan_run.id,
+        project_id=project_id,
+        metadata={"idempotency_key": payload.idempotency_key, "plan_version_id": version.id},
+    )
+    db.commit()
+    db.refresh(plan_run)
+    try:
+        if get_settings().execution_mode == "celery":
+            advance_plan_task.delay(plan_run.id)
+        else:
+            background.add_task(run_plan_inline, plan_run.id)
+    except Exception as exc:
+        plan_run.status = "failed"
+        plan_run.finished_at = now()
+        db.commit()
+        raise HTTPException(status_code=503, detail="plan execution queue is unavailable") from exc
+    return serialize_plan_run(db, plan_run, serialize_run)
 
 
 @app.get("/healthz")
@@ -310,6 +419,198 @@ def get_test_case(test_case_id: str, db: Session = Depends(get_db), identity: Id
     require_member_read(db, case.project_id, identity)
     versions = db.query(models.TestCaseVersion).filter(models.TestCaseVersion.test_case_id == case.id).order_by(models.TestCaseVersion.version).all()
     return TestCaseOut(id=case.id, project_id=case.project_id, name=case.name, versions=[serialize_version(v) for v in versions], created_at=case.created_at)
+
+
+@app.post("/api/v1/projects/{project_id}/test-plans", response_model=TestPlanOut, status_code=201)
+def create_test_plan(project_id: str, payload: TestPlanCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestPlanOut:
+    require_project_admin(db, project_id, identity)
+    plan = models.TestPlan(project_id=project_id, name=payload.name)
+    db.add(plan)
+    db.flush()
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_plan.created", resource_type="test_plan", resource_id=plan.id, project_id=project_id)
+    db.commit()
+    db.refresh(plan)
+    return serialize_plan(db, plan)
+
+
+@app.get("/api/v1/test-plans/{plan_id}", response_model=TestPlanOut)
+def get_test_plan(plan_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestPlanOut:
+    plan = db.get(models.TestPlan, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="test plan not found")
+    require_member_read(db, plan.project_id, identity)
+    return serialize_plan(db, plan)
+
+
+@app.post("/api/v1/test-plans/{plan_id}/versions", response_model=TestPlanVersionOut, status_code=201)
+def create_test_plan_version(plan_id: str, _payload: TestPlanVersionCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestPlanVersionOut:
+    plan = db.get(models.TestPlan, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="test plan not found")
+    require_project_admin(db, plan.project_id, identity)
+    latest = db.query(models.TestPlanVersion).filter(models.TestPlanVersion.test_plan_id == plan.id).order_by(models.TestPlanVersion.version.desc()).first()
+    version = models.TestPlanVersion(test_plan_id=plan.id, version=(latest.version + 1 if latest else 1), status="draft")
+    db.add(version)
+    db.flush()
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_plan_version.created", resource_type="test_plan_version", resource_id=version.id, project_id=plan.project_id)
+    db.commit()
+    db.refresh(version)
+    return serialize_plan_version(db, version)
+
+
+@app.get("/api/v1/test-plan-versions/{version_id}", response_model=TestPlanVersionOut)
+def get_test_plan_version(version_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestPlanVersionOut:
+    version, plan = _plan_version_project(db, version_id)
+    require_member_read(db, plan.project_id, identity)
+    return serialize_plan_version(db, version)
+
+
+@app.post("/api/v1/test-plan-versions/{version_id}/items", response_model=PlanItemOut, status_code=201)
+def add_test_plan_item(version_id: str, payload: PlanItemCreate, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> PlanItemOut:
+    version, plan = _plan_version_project(db, version_id)
+    require_project_admin(db, plan.project_id, identity)
+    if version.status != "draft":
+        raise HTTPException(status_code=409, detail="published plan versions are immutable")
+    case_version = db.get(models.TestCaseVersion, payload.test_case_version_id)
+    case = db.get(models.TestCase, case_version.test_case_id) if case_version else None
+    if case_version is None or case is None or case.project_id != plan.project_id:
+        raise HTTPException(status_code=403, detail="test case version belongs to another project")
+    duplicate = db.query(models.PlanItem).filter(models.PlanItem.plan_version_id == version.id, models.PlanItem.ordinal == payload.ordinal).first()
+    if duplicate is not None:
+        raise HTTPException(status_code=409, detail="plan ordinal is already occupied")
+    item = models.PlanItem(plan_version_id=version.id, ordinal=payload.ordinal, test_case_version_id=case_version.id, enabled=payload.enabled)
+    db.add(item)
+    version.content_hash = None
+    db.flush()
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_plan_item.created", resource_type="plan_item", resource_id=item.id, project_id=plan.project_id, metadata={"ordinal": item.ordinal})
+    db.commit()
+    db.refresh(item)
+    return PlanItemOut(id=item.id, plan_version_id=item.plan_version_id, ordinal=item.ordinal, test_case_version_id=item.test_case_version_id, enabled=item.enabled, created_at=item.created_at)
+
+
+@app.delete("/api/v1/test-plan-versions/{version_id}/items/{item_id}", status_code=204)
+def delete_test_plan_item(version_id: str, item_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> Response:
+    version, plan = _plan_version_project(db, version_id)
+    require_project_admin(db, plan.project_id, identity)
+    if version.status != "draft":
+        raise HTTPException(status_code=409, detail="published plan versions are immutable")
+    item = db.get(models.PlanItem, item_id)
+    if item is None or item.plan_version_id != version.id:
+        raise HTTPException(status_code=404, detail="plan item not found")
+    db.delete(item)
+    version.content_hash = None
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_plan_item.deleted", resource_type="plan_item", resource_id=item.id, project_id=plan.project_id)
+    db.commit()
+    return Response(status_code=204)
+
+
+@app.post("/api/v1/test-plan-versions/{version_id}/publish", response_model=TestPlanVersionOut)
+def publish_test_plan_version(version_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> TestPlanVersionOut:
+    version, plan = _plan_version_project(db, version_id)
+    require_project_admin(db, plan.project_id, identity)
+    if version.status != "draft":
+        raise HTTPException(status_code=409, detail="plan version is already published")
+    items = db.query(models.PlanItem).filter(models.PlanItem.plan_version_id == version.id).all()
+    if not items or not any(item.enabled for item in items):
+        raise HTTPException(status_code=409, detail="empty plans cannot be published")
+    version.status = "published"
+    version.content_hash = plan_content_hash(db, version)
+    version.published_at = now()
+    record(db, actor=identity.username, actor_user_id=identity.user_id, action="test_plan_version.published", resource_type="test_plan_version", resource_id=version.id, project_id=plan.project_id, metadata={"content_hash": version.content_hash})
+    db.commit()
+    db.refresh(version)
+    return serialize_plan_version(db, version)
+
+
+@app.post("/api/v1/projects/{project_id}/plan-runs", response_model=PlanRunOut, status_code=201)
+def create_plan_run(project_id: str, payload: PlanRunCreate, background: BackgroundTasks, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> PlanRunOut:
+    require_case_write(db, project_id, identity)
+    return _create_plan_run(project_id, payload, background, db, requested_by=identity.username, requested_by_user_id=identity.user_id, audit_actor=identity.username, audit_actor_user_id=identity.user_id)
+
+
+@app.get("/api/v1/plan-runs/{plan_run_id}", response_model=PlanRunOut)
+def get_plan_run(plan_run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> PlanRunOut:
+    plan_run = db.get(models.PlanRun, plan_run_id)
+    if plan_run is None:
+        raise HTTPException(status_code=404, detail="plan run not found")
+    require_member_read(db, plan_run.project_id, identity)
+    return serialize_plan_run(db, plan_run, serialize_run)
+
+
+@app.get("/api/v1/plan-runs/{plan_run_id}/quality-gate", response_model=PlanQualityGateOut)
+def get_plan_quality_gate(plan_run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> PlanQualityGateOut:
+    plan_run = db.get(models.PlanRun, plan_run_id)
+    if plan_run is None:
+        raise HTTPException(status_code=404, detail="plan run not found")
+    require_member_read(db, plan_run.project_id, identity)
+    return plan_quality_gate(db, plan_run)
+
+
+@app.post("/api/v1/plan-runs/{plan_run_id}/cancel", response_model=PlanRunOut)
+def cancel_plan_run(plan_run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> PlanRunOut:
+    plan_run = db.get(models.PlanRun, plan_run_id)
+    if plan_run is None:
+        raise HTTPException(status_code=404, detail="plan run not found")
+    require_case_write(db, plan_run.project_id, identity)
+    if plan_run.status in {"created", "queued", "running"}:
+        plan_run.status = "cancelled"
+        plan_run.finished_at = now()
+        rows = db.query(models.PlanRunItem).filter(models.PlanRunItem.plan_run_id == plan_run.id).all()
+        for row in rows:
+            child = db.get(models.TestRun, row.test_run_id) if row.test_run_id else None
+            if child is None:
+                if row.status == "pending":
+                    row.status = "cancelled"
+                    row.finished_at = now()
+                continue
+            if child.status in {"created", "queued", "leased", "running"}:
+                child.status = "cancelled"
+                child.finished_at = now()
+                attempt = db.query(models.TestAttempt).filter(models.TestAttempt.run_id == child.id).order_by(models.TestAttempt.attempt_number.desc()).first()
+                if attempt is not None:
+                    attempt.status = "cancelled"
+                    attempt.finished_at = now()
+            row.status = "cancelled" if child.status == "cancelled" else child.status
+            row.finished_at = now() if row.status in CHILD_TERMINAL_STATES else None
+        record(db, actor=identity.username, actor_user_id=identity.user_id, action="plan_run.cancelled", resource_type="plan_run", resource_id=plan_run.id, project_id=plan_run.project_id)
+        db.commit()
+    return serialize_plan_run(db, plan_run, serialize_run)
+
+
+@app.post("/api/v1/ci/projects/{project_id}/plan-runs", response_model=PlanRunOut, status_code=201)
+def ci_plan_run(project_id: str, payload: CIPlanRunCreate, background: BackgroundTasks, db: Session = Depends(get_db), token: CIIdentity = Depends(ci_token)) -> PlanRunOut:
+    require_ci_scope(token, "run:submit")
+    if token.project_id != project_id:
+        raise HTTPException(status_code=403, detail="permission denied")
+    return _create_plan_run(project_id, payload, background, db, requested_by=f"ci:{token.token_id}", requested_by_user_id=None, audit_actor=f"ci:{token.token_id}", audit_actor_user_id=None)
+
+
+def _ci_plan_run_for_token(plan_run_id: str, db: Session, token: CIIdentity) -> models.PlanRun:
+    plan_run = db.get(models.PlanRun, plan_run_id)
+    if plan_run is None:
+        raise HTTPException(status_code=404, detail="plan run not found")
+    if plan_run.project_id != token.project_id:
+        raise HTTPException(status_code=403, detail="permission denied")
+    return plan_run
+
+
+@app.get("/api/v1/ci/plan-runs/{plan_run_id}", response_model=PlanRunOut)
+def ci_get_plan_run(plan_run_id: str, db: Session = Depends(get_db), token: CIIdentity = Depends(ci_token)) -> PlanRunOut:
+    require_ci_scope(token, "run:read")
+    plan_run = _ci_plan_run_for_token(plan_run_id, db, token)
+    record(db, actor=f"ci:{token.token_id}", action="ci_plan_run.read", resource_type="plan_run", resource_id=plan_run.id, project_id=plan_run.project_id)
+    db.commit()
+    return serialize_plan_run(db, plan_run, serialize_run)
+
+
+@app.get("/api/v1/ci/plan-runs/{plan_run_id}/quality-gate", response_model=PlanQualityGateOut)
+def ci_get_plan_quality_gate(plan_run_id: str, db: Session = Depends(get_db), token: CIIdentity = Depends(ci_token)) -> PlanQualityGateOut:
+    require_ci_scope(token, "run:read")
+    plan_run = _ci_plan_run_for_token(plan_run_id, db, token)
+    gate = plan_quality_gate(db, plan_run)
+    record(db, actor=f"ci:{token.token_id}", action="ci_plan_quality_gate.read", resource_type="plan_run", resource_id=plan_run.id, project_id=plan_run.project_id, metadata={"status": gate.status, "reason": gate.reason})
+    db.commit()
+    return gate
 
 
 def _background_execute(run_id: str, attempt_id: str) -> None:

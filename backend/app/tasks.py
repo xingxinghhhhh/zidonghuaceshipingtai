@@ -18,6 +18,10 @@ celery_app.conf.update(
         "recover-stale-runs": {
             "task": "testops.recover_stale_runs",
             "schedule": float(settings.worker_heartbeat_interval_seconds),
+        },
+        "recover-stale-plan-runs": {
+            "task": "testops.recover_stale_plan_runs",
+            "schedule": float(settings.worker_heartbeat_interval_seconds),
         }
     },
 )
@@ -88,6 +92,18 @@ def execute_run_task(run_id: str) -> None:
         stop.set()
         heartbeat.join(timeout=max(1, settings.worker_heartbeat_interval_seconds))
         db.close()
+        from .plans import plan_run_id_for_child
+
+        plan_run_id = plan_run_id_for_child(run_id)
+        if plan_run_id is not None:
+            advance_plan_task.delay(plan_run_id)
+
+
+@celery_app.task(name="testops.advance_plan", acks_late=True)  # type: ignore[untyped-decorator]
+def advance_plan_task(plan_run_id: str) -> None:
+    from .plans import advance_plan_run
+
+    advance_plan_run(plan_run_id)
 
 
 @celery_app.task(name="testops.recover_stale_runs")  # type: ignore[untyped-decorator]
@@ -97,6 +113,27 @@ def recover_stale_runs_task() -> int:
 
     db = SessionLocal()
     try:
-        return recover_stale_runs(db)
+        recovered = recover_stale_runs(db)
+        from .plans import plan_run_ids_with_recovered_children
+
+        plan_run_ids = plan_run_ids_with_recovered_children(db)
     finally:
         db.close()
+    for plan_run_id in plan_run_ids:
+        advance_plan_task.delay(plan_run_id)
+    return recovered
+
+
+@celery_app.task(name="testops.recover_stale_plan_runs")  # type: ignore[untyped-decorator]
+def recover_stale_plan_runs_task() -> int:
+    from .db import SessionLocal
+    from .plans import recover_stale_plan_run_ids
+
+    db = SessionLocal()
+    try:
+        plan_run_ids = recover_stale_plan_run_ids(db)
+    finally:
+        db.close()
+    for plan_run_id in plan_run_ids:
+        advance_plan_task.delay(plan_run_id)
+    return len(plan_run_ids)

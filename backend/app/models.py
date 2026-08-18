@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -101,6 +101,37 @@ class TestCaseVersion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class TestPlan(Base):
+    __tablename__ = "test_plans"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class TestPlanVersion(Base):
+    __tablename__ = "test_plan_versions"
+    __table_args__ = (UniqueConstraint("test_plan_id", "version", name="uq_test_plan_version"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    test_plan_id: Mapped[str] = mapped_column(ForeignKey("test_plans.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(40), default="draft", index=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PlanItem(Base):
+    __tablename__ = "plan_items"
+    __table_args__ = (UniqueConstraint("plan_version_id", "ordinal", name="uq_plan_item_ordinal"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    plan_version_id: Mapped[str] = mapped_column(ForeignKey("test_plan_versions.id"), index=True)
+    ordinal: Mapped[int] = mapped_column(Integer)
+    test_case_version_id: Mapped[str] = mapped_column(ForeignKey("test_case_versions.id"), index=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class TestRun(Base):
     __tablename__ = "test_runs"
     __table_args__ = (UniqueConstraint("project_id", "idempotency_key", name="uq_run_idempotency"),)
@@ -134,6 +165,43 @@ class TestAttempt(Base):
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PlanRun(Base):
+    __tablename__ = "plan_runs"
+    __table_args__ = (UniqueConstraint("project_id", "idempotency_key", name="uq_plan_run_idempotency"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    plan_version_id: Mapped[str] = mapped_column(ForeignKey("test_plan_versions.id"), index=True)
+    environment_id: Mapped[str] = mapped_column(ForeignKey("environments.id"))
+    status: Mapped[str] = mapped_column(String(40), default="created", index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(200))
+    requested_by: Mapped[str] = mapped_column(String(120))
+    requested_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    executor_kind: Mapped[str] = mapped_column(String(40), default="api")
+    source: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    commit: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lease_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PlanRunItem(Base):
+    __tablename__ = "plan_run_items"
+    __table_args__ = (
+        UniqueConstraint("plan_run_id", "plan_item_id", name="uq_plan_run_item"),
+        Index("ix_plan_run_items_test_run_id", "test_run_id", unique=True),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    plan_run_id: Mapped[str] = mapped_column(ForeignKey("plan_runs.id"), index=True)
+    plan_item_id: Mapped[str] = mapped_column(ForeignKey("plan_items.id"), index=True)
+    test_run_id: Mapped[str | None] = mapped_column(ForeignKey("test_runs.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(40), default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

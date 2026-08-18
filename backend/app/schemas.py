@@ -135,6 +135,48 @@ class TestCaseOut(StrictModel):
     created_at: datetime
 
 
+class TestPlanCreate(StrictModel):
+    name: str = Field(min_length=1, max_length=160)
+
+
+class TestPlanVersionCreate(StrictModel):
+    pass
+
+
+class PlanItemCreate(StrictModel):
+    ordinal: int = Field(ge=1, le=10000)
+    test_case_version_id: str
+    enabled: bool = True
+
+
+class PlanItemOut(StrictModel):
+    id: str
+    plan_version_id: str
+    ordinal: int
+    test_case_version_id: str
+    enabled: bool
+    created_at: datetime
+
+
+class TestPlanVersionOut(StrictModel):
+    id: str
+    test_plan_id: str
+    version: int
+    status: Literal["draft", "published"]
+    content_hash: str | None
+    created_at: datetime
+    published_at: datetime | None
+    items: list[PlanItemOut] = Field(default_factory=list)
+
+
+class TestPlanOut(StrictModel):
+    id: str
+    project_id: str
+    name: str
+    created_at: datetime
+    versions: list[TestPlanVersionOut] = Field(default_factory=list)
+
+
 class RunCreate(StrictModel):
     environment_id: str
     test_case_version_id: str
@@ -188,6 +230,29 @@ class CIRunCreate(StrictModel):
 
     @model_validator(mode="after")
     def reject_sensitive_ci_metadata(self) -> "CIRunCreate":
+        values = (self.idempotency_key, self.source, self.ref, self.commit)
+        normalized = " ".join(value.lower() for value in values if value is not None)
+        if any(marker in normalized for marker in ("tst_ci_", "bearer ", "password", "secret", "token=")):
+            raise ValueError("CI metadata must not contain credentials")
+        return self
+
+
+class PlanRunCreate(StrictModel):
+    environment_id: str
+    plan_version_id: str
+    idempotency_key: str = Field(min_length=1, max_length=200)
+
+
+class CIPlanRunCreate(StrictModel):
+    environment_id: str
+    plan_version_id: str
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    source: str | None = Field(default=None, min_length=1, max_length=200)
+    ref: str | None = Field(default=None, min_length=1, max_length=200)
+    commit: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def reject_sensitive_ci_metadata(self) -> "CIPlanRunCreate":
         values = (self.idempotency_key, self.source, self.ref, self.commit)
         normalized = " ".join(value.lower() for value in values if value is not None)
         if any(marker in normalized for marker in ("tst_ci_", "bearer ", "password", "secret", "token=")):
@@ -254,6 +319,56 @@ class RunOut(StrictModel):
     finished_at: datetime | None
     attempts: list[AttemptOut] = Field(default_factory=list)
     artifacts: list[ArtifactOut] = Field(default_factory=list)
+
+
+class PlanRunItemOut(StrictModel):
+    id: str
+    plan_item_id: str
+    ordinal: int
+    test_case_version_id: str
+    enabled: bool
+    status: str
+    test_run_id: str | None
+    run: RunOut | None = None
+    error_code: str | None = None
+
+
+class PlanRunOut(StrictModel):
+    id: str
+    project_id: str
+    plan_version_id: str
+    environment_id: str
+    status: str
+    idempotency_key: str
+    requested_by: str
+    executor_kind: str
+    source: str | None
+    ref: str | None
+    commit: str | None
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+    items: list[PlanRunItemOut] = Field(default_factory=list)
+
+
+class PlanGateFailure(StrictModel):
+    plan_item_id: str
+    ordinal: int
+    test_run_id: str | None
+    status: str
+    error_code: str | None
+
+
+class PlanQualityGateOut(StrictModel):
+    plan_run_id: str
+    plan_status: str
+    status: Literal["pending", "passed", "failed"]
+    reason: str
+    total: int
+    passed: int
+    failed: int
+    cancelled: int
+    failures: list[PlanGateFailure] = Field(default_factory=list)
 
 
 class WorkerRegister(StrictModel):

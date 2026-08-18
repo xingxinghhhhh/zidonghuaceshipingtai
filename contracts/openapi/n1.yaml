@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Enterprise TestOps Platform N3
+  title: Enterprise TestOps Platform N4
   version: 0.1.0
 servers:
   - url: http://localhost:8000
@@ -15,6 +15,18 @@ paths:
     post: {responses: {"201": {description: created}, "403": {description: forbidden}}}
   /api/v1/projects/{project_id}/test-cases:
     post: {responses: {"201": {description: created}, "422": {description: invalid}}}
+  /api/v1/projects/{project_id}/test-plans:
+    post: {responses: {"201": {description: created}, "403": {description: forbidden}}}
+  /api/v1/test-plans/{plan_id}:
+    get: {responses: {"200": {description: plan with versions}}}
+  /api/v1/test-plans/{plan_id}/versions:
+    post: {responses: {"201": {description: draft version}, "403": {description: forbidden}}}
+  /api/v1/test-plan-versions/{version_id}:
+    get: {responses: {"200": {description: immutable plan version}}}
+  /api/v1/test-plan-versions/{version_id}/items:
+    post: {responses: {"201": {description: plan item}, "403": {description: forbidden}, "409": {description: immutable or duplicate}}}
+  /api/v1/test-plan-versions/{version_id}/publish:
+    post: {responses: {"200": {description: published immutable version}, "409": {description: empty or already published}}}
   /api/v1/projects/{project_id}/runs:
     post: {responses: {"201": {description: queued}, "400": {description: invalid}}}
   /api/v1/runs/{run_id}:
@@ -60,3 +72,17 @@ paths:
         "200": {description: deterministic quality gate}
         "401": {description: CI token required or inactive}
         "403": {description: project or scope forbidden}
+  /api/v1/projects/{project_id}/plan-runs:
+    post: {responses: {"201": {description: queued plan run}, "403": {description: forbidden}, "409": {description: idempotency conflict}}}
+  /api/v1/plan-runs/{plan_run_id}:
+    get: {responses: {"200": {description: plan run with ordered child runs}}}
+  /api/v1/plan-runs/{plan_run_id}/quality-gate:
+    get: {responses: {"200": {description: aggregated fail-closed plan gate}}}
+  /api/v1/plan-runs/{plan_run_id}/cancel:
+    post: {responses: {"200": {description: cancelled plan run}}}
+  /api/v1/ci/projects/{project_id}/plan-runs:
+    post: {responses: {"201": {description: queued CI plan run}, "401": {description: CI token required}, "403": {description: project or scope forbidden}}}
+  /api/v1/ci/plan-runs/{plan_run_id}:
+    get: {responses: {"200": {description: CI plan run state}, "401": {description: CI token required}, "403": {description: project or scope forbidden}}}
+  /api/v1/ci/plan-runs/{plan_run_id}/quality-gate:
+    get: {responses: {"200": {description: CI aggregated quality gate}, "401": {description: CI token required}, "403": {description: project or scope forbidden}}}
