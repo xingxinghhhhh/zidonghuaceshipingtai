@@ -28,6 +28,20 @@ def _valid_settings(**overrides: object) -> tuple[Settings, dict[str, str]]:
         "secret_master_key": "master-secret",
         "local_auth_bypass": False,
         "cookie_secure": True,
+        "auth_mode": "oidc",
+        "oidc_issuer_url": "https://idp.example.internal",
+        "oidc_client_id": "testops",
+        "oidc_client_secret": "oidc-secret",
+        "oidc_allowed_audience": "testops",
+        "oidc_redirect_uri": "https://testops.example.internal/api/v1/auth/oidc/callback",
+        "oidc_post_logout_redirect_uri": "https://testops.example.internal/login",
+        "oidc_role_claim": "roles",
+        "oidc_groups_claim": "groups",
+        "oidc_project_role_map": "{}",
+        "oidc_scope": "openid profile email",
+        "oidc_discovery_timeout_seconds": 5,
+        "oidc_jwks_cache_seconds": 300,
+        "break_glass_enabled": False,
     }
     values.update(overrides)
     environment = {
@@ -49,6 +63,20 @@ def _valid_settings(**overrides: object) -> tuple[Settings, dict[str, str]]:
         "SECRET_MASTER_KEY": "master-secret",
         "LOCAL_AUTH_BYPASS": "false",
         "COOKIE_SECURE": "true",
+        "AUTH_MODE": "oidc",
+        "OIDC_ISSUER_URL": "https://idp.example.internal",
+        "OIDC_CLIENT_ID": "testops",
+        "OIDC_CLIENT_SECRET": "oidc-secret",
+        "OIDC_ALLOWED_AUDIENCE": "testops",
+        "OIDC_REDIRECT_URI": "https://testops.example.internal/api/v1/auth/oidc/callback",
+        "OIDC_POST_LOGOUT_REDIRECT_URI": "https://testops.example.internal/login",
+        "OIDC_ROLE_CLAIM": "roles",
+        "OIDC_GROUPS_CLAIM": "groups",
+        "OIDC_PROJECT_ROLE_MAP": "{}",
+        "OIDC_SCOPE": "openid profile email",
+        "OIDC_DISCOVERY_TIMEOUT_SECONDS": "5",
+        "OIDC_JWKS_CACHE_SECONDS": "300",
+        "BREAK_GLASS_ENABLED": "false",
     }
     return Settings(**values), environment
 
@@ -99,3 +127,16 @@ def test_development_configuration_is_not_implicitly_promoted() -> None:
     environment["APP_ENV"] = "development"
     with pytest.raises(ReleaseConfigError, match="APP_ENV"):
         validate_release_settings(settings, environ=environment)
+
+
+def test_release_configuration_fails_closed_without_oidc() -> None:
+    settings, environment = _valid_settings()
+    environment.pop("OIDC_CLIENT_SECRET")
+    with pytest.raises(ReleaseConfigError, match="OIDC_CLIENT_SECRET"):
+        validate_release_settings(settings, environ=environment)
+
+
+def test_release_configuration_allows_only_explicit_test_http_provider() -> None:
+    settings, environment = _valid_settings(oidc_issuer_url="http://oidc-provider:8081", oidc_allow_insecure_http=True)
+    environment["OIDC_ISSUER_URL"] = "http://oidc-provider:8081"
+    validate_release_settings(settings, environ=environment)

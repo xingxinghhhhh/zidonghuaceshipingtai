@@ -1,0 +1,23 @@
+services:
+  oidc-provider:
+    build:
+      context: .
+      dockerfile: infra/python.Dockerfile
+    environment:
+      OIDC_PROVIDER_ISSUER: http://oidc-provider:8081
+      OIDC_PROVIDER_CLIENT_ID: testops
+      OIDC_PROVIDER_PORT: "8081"
+    command: python e2e/oidc_test_provider.py
+    ports: !override
+      - "127.0.0.1:${OIDC_PROVIDER_PORT:?OIDC_PROVIDER_PORT must be set}:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz')"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  api:
+    depends_on:
+      oidc-provider: {condition: service_healthy}
+  worker:
+    depends_on:
+      oidc-provider: {condition: service_healthy}

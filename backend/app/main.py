@@ -7,6 +7,7 @@ from typing import cast
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -52,6 +53,7 @@ from .observability import (
     reset_request_context,
     set_request_context,
 )
+from .oidc import OIDCError, complete_login, local_login_allowed, start_login
 from .plans import (
     CHILD_TERMINAL_STATES,
     plan_content_hash,
@@ -170,6 +172,12 @@ def now() -> datetime:
 
 def serialize_user(user: models.User) -> UserOut:
     return UserOut(id=user.id, username=user.username, platform_role=user.platform_role, active=user.active, created_at=user.created_at)
+
+
+def _set_session_cookies(response: Response, raw_token: str, raw_csrf: str) -> None:
+    settings = get_settings()
+    response.set_cookie(settings.session_cookie_name, raw_token, max_age=settings.session_ttl_seconds, httponly=True, secure=settings.cookie_secure, samesite="lax", path="/")
+    response.set_cookie(settings.csrf_cookie_name, raw_csrf, max_age=settings.session_ttl_seconds, httponly=False, secure=settings.cookie_secure, samesite="lax", path="/")
 
 
 def serialize_project(project: models.Project) -> ProjectOut:
@@ -313,6 +321,10 @@ def metrics(db: Session = Depends(get_db)) -> Response:
 
 @app.post("/api/v1/auth/login", response_model=UserOut)
 def login(payload: LoginRequest, response: Response, db: Session = Depends(get_db)) -> UserOut:
+    settings = get_settings()
+    if not local_login_allowed(payload.username, settings):
+        record_auth("local_auth_disabled")
+        raise HTTPException(status_code=401, detail="local authentication is disabled")
     if not login_allowed(payload.username):
         record_auth("rate_limited")
         raise HTTPException(status_code=429, detail="too many login attempts")
@@ -324,11 +336,42 @@ def login(payload: LoginRequest, response: Response, db: Session = Depends(get_d
     clear_login_failures(payload.username)
     _session, raw_token, raw_csrf = create_session(db, user)
     db.commit()
-    settings = get_settings()
-    response.set_cookie(settings.session_cookie_name, raw_token, max_age=settings.session_ttl_seconds, httponly=True, secure=settings.cookie_secure, samesite="lax", path="/")
-    response.set_cookie(settings.csrf_cookie_name, raw_csrf, max_age=settings.session_ttl_seconds, httponly=False, secure=settings.cookie_secure, samesite="lax", path="/")
+    _set_session_cookies(response, raw_token, raw_csrf)
+    record(db, actor=user.username, actor_user_id=user.id, action="auth.login", resource_type="user", resource_id=user.id, metadata={"auth_source": "local_break_glass" if settings.auth_mode == "oidc" else "local", "result": "success"})
+    db.commit()
     record_auth("success")
     return serialize_user(user)
+
+
+@app.get("/api/v1/auth/oidc/start")
+def oidc_start() -> RedirectResponse:
+    try:
+        return RedirectResponse(start_login(), status_code=307)
+    except OIDCError as exc:
+        raise HTTPException(status_code=503, detail="OIDC provider is unavailable") from exc
+
+
+@app.get("/api/v1/auth/oidc/callback")
+def oidc_callback(code: str | None = None, state: str | None = None, error: str | None = None, db: Session = Depends(get_db)) -> RedirectResponse:
+    if error or not code or not state:
+        raise HTTPException(status_code=401, detail="OIDC authentication failed")
+    try:
+        user, _session, raw_token, raw_csrf = complete_login(db, code, state)
+    except OIDCError as exc:
+        db.rollback()
+        record_auth("oidc_failure")
+        raise HTTPException(status_code=401, detail="OIDC authentication failed") from exc
+    response = RedirectResponse(get_settings().web_origin, status_code=303)
+    _set_session_cookies(response, raw_token, raw_csrf)
+    record(db, actor=user.username, actor_user_id=user.id, action="auth.login", resource_type="user", resource_id=user.id, metadata={"auth_source": "oidc", "result": "success"})
+    db.commit()
+    record_auth("oidc_success")
+    return response
+
+
+@app.post("/api/v1/auth/oidc/logout")
+def oidc_logout(response: Response, identity: Identity = Depends(current_identity), db: Session = Depends(get_db)) -> dict[str, str]:
+    return logout(response, identity, db)
 
 
 @app.get("/api/v1/auth/me", response_model=UserOut)

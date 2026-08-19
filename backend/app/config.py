@@ -40,6 +40,23 @@ class Settings(BaseSettings):
     secret_master_key: str | None = None
     local_auth_bypass: bool = False
     release_config_version: str = "release-config-v1"
+    auth_mode: str = "local"
+    oidc_issuer_url: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = None
+    oidc_allowed_audience: str | None = None
+    oidc_redirect_uri: str | None = None
+    oidc_post_logout_redirect_uri: str | None = None
+    oidc_role_claim: str = "roles"
+    oidc_groups_claim: str = "groups"
+    oidc_project_claim: str | None = None
+    oidc_project_role_map: str = "{}"
+    oidc_scope: str = "openid profile email"
+    oidc_discovery_timeout_seconds: float = 5.0
+    oidc_jwks_cache_seconds: int = 300
+    oidc_allow_insecure_http: bool = False
+    break_glass_enabled: bool = False
+    break_glass_username: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

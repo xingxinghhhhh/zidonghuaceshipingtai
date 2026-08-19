@@ -25,6 +25,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
 export async function login(username: string, password: string): Promise<User> {
   return apiRequest<User>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
 }
+export function startOidcLogin(): void { window.location.href = `${apiBase}/api/v1/auth/oidc/start`; }
 
 export async function logout(): Promise<void> { await apiRequest("/api/v1/auth/logout", { method: "POST" }); }
 export async function getMe(): Promise<User> { return apiRequest<User>("/api/v1/auth/me"); }

@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from sqlalchemy.engine import make_url
 
 from .config import Settings, get_settings
+from .oidc import ensure_release_oidc
 
 RELEASE_CONFIG_VERSION: Final = "release-config-v1"
 RELEASE_ENVS: Final = frozenset({"service", "release"})
@@ -67,6 +68,11 @@ def _validate_url(name: str, value: str, schemes: set[str]) -> None:
         raise ReleaseConfigError(f"{name} must be an explicit URL using {allowed}")
 
 
+def _origin(value: str) -> str:
+    parsed = urlparse(value)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
 def validate_release_settings(settings: Settings | None = None, *, environ: Mapping[str, str] | None = None) -> None:
     """Validate all settings that define the private release boundary.
 
@@ -104,8 +110,22 @@ def validate_release_settings(settings: Settings | None = None, *, environ: Mapp
             "WORKER_SERVICE_TOKEN",
             "SECRET_MASTER_KEY",
             "LOCAL_AUTH_BYPASS",
-            "COOKIE_SECURE",
-        ),
+        "COOKIE_SECURE",
+            "AUTH_MODE",
+            "OIDC_ISSUER_URL",
+            "OIDC_CLIENT_ID",
+            "OIDC_CLIENT_SECRET",
+            "OIDC_ALLOWED_AUDIENCE",
+            "OIDC_REDIRECT_URI",
+            "OIDC_POST_LOGOUT_REDIRECT_URI",
+            "OIDC_ROLE_CLAIM",
+            "OIDC_GROUPS_CLAIM",
+            "OIDC_PROJECT_ROLE_MAP",
+            "OIDC_SCOPE",
+            "OIDC_DISCOVERY_TIMEOUT_SECONDS",
+            "OIDC_JWKS_CACHE_SECONDS",
+            "BREAK_GLASS_ENABLED",
+    ),
     )
 
     try:
@@ -123,6 +143,16 @@ def validate_release_settings(settings: Settings | None = None, *, environ: Mapp
     _validate_url("S3_ENDPOINT_URL", settings.s3_endpoint_url or "", {"http", "https"})
     _validate_url("FIXTURE_BASE_URL", settings.fixture_base_url, {"http", "https"})
     _validate_origin(settings.web_origin)
+    issuer = settings.oidc_issuer_url or ""
+    issuer_scheme = {"https"}
+    parsed_issuer = urlparse(issuer)
+    if settings.oidc_allow_insecure_http and parsed_issuer.hostname in {"localhost", "127.0.0.1", "::1", "oidc-provider"}:
+        issuer_scheme.add("http")
+    _validate_url("OIDC_ISSUER_URL", issuer, issuer_scheme)
+    _validate_url("OIDC_REDIRECT_URI", settings.oidc_redirect_uri or "", {"http", "https"})
+    _validate_url("OIDC_POST_LOGOUT_REDIRECT_URI", settings.oidc_post_logout_redirect_uri or "", {"http", "https"})
+    if _origin(settings.oidc_redirect_uri or "") != _origin(settings.web_origin) or _origin(settings.oidc_post_logout_redirect_uri or "") != _origin(settings.web_origin):
+        raise ReleaseConfigError("OIDC redirect URIs must use the configured WEB_ORIGIN")
 
     if _is_placeholder(settings.s3_access_key) or _is_placeholder(settings.s3_secret_key):
         raise ReleaseConfigError("S3 credentials must not use development placeholders")
@@ -132,6 +162,14 @@ def validate_release_settings(settings: Settings | None = None, *, environ: Mapp
         raise ReleaseConfigError("LOCAL_AUTH_BYPASS must be false in the release profile")
     if not settings.cookie_secure:
         raise ReleaseConfigError("COOKIE_SECURE must be true in the release profile")
+    try:
+        ensure_release_oidc(settings)
+    except ValueError as exc:
+        raise ReleaseConfigError(str(exc)) from exc
+    if settings.break_glass_enabled and _is_placeholder(settings.break_glass_username):
+        raise ReleaseConfigError("BREAK_GLASS_USERNAME must identify an explicit existing user")
+    if settings.auth_mode != "oidc":
+        raise ReleaseConfigError("AUTH_MODE must be oidc in the release profile")
     if not settings.task_container_network or _is_placeholder(settings.task_container_network):
         raise ReleaseConfigError("TASK_CONTAINER_NETWORK must be explicit")
     hosts = [host.strip() for host in settings.task_allowed_hosts.split(",") if host.strip()]
@@ -150,6 +188,9 @@ def validate_release_settings(settings: Settings | None = None, *, environ: Mapp
     values = [value for value in secrets.values() if value is not None]
     if len(values) != len(set(values)):
         raise ReleaseConfigError("database, storage, master, and Worker credentials must be distinct")
+    oidc_secrets = [settings.oidc_client_secret, settings.secret_master_key, settings.worker_service_token]
+    if len([value for value in oidc_secrets if value]) != len({value for value in oidc_secrets if value}):
+        raise ReleaseConfigError("OIDC client, master, and Worker credentials must be distinct")
 
 
 def assert_release_settings() -> None:

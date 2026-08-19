@@ -95,6 +95,7 @@ def main() -> int:
                     "S3_SECRET_KEY",
                     "SECRET_MASTER_KEY",
                     "WORKER_SERVICE_TOKEN",
+                    "OIDC_CLIENT_SECRET",
                 ],
             },
             "deployment_constraints": {

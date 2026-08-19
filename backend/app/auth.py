@@ -34,6 +34,7 @@ class Identity:
     username: str
     platform_role: str | None
     session_id: str
+    auth_source: str = "local"
 
     @property
     def is_platform_admin(self) -> bool:
@@ -60,7 +61,9 @@ def hash_password(password: str) -> str:
     return PASSWORD_HASHER.hash(password)
 
 
-def verify_password(password_hash: str, password: str) -> bool:
+def verify_password(password_hash: str | None, password: str) -> bool:
+    if not password_hash:
+        return False
     try:
         return PASSWORD_HASHER.verify(password_hash, password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
@@ -155,7 +158,8 @@ def _identity_from_token(db: Session, raw_token: str | None) -> Identity:
         raise _unauthorized()
     session.last_seen_at = _utcnow()
     db.commit()
-    return Identity(user_id=user.id, username=user.username, platform_role=user.platform_role, session_id=session.id)
+    source = "oidc" if user.oidc_issuer and user.oidc_subject else "local"
+    return Identity(user_id=user.id, username=user.username, platform_role=user.platform_role, session_id=session.id, auth_source=source)
 
 
 def actor_from_headers(
