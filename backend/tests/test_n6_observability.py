@@ -32,3 +32,14 @@ def test_project_diagnostics_are_project_admin_only() -> None:
     assert summary.status_code == 200
     assert summary.json()["project_id"] == project["id"]
     assert client.get(f"/api/v1/projects/{project['id']}/diagnostics/failures", headers={"x-actor": "bob"}).status_code == 403
+
+
+def test_cross_project_run_diagnostics_hide_run_existence() -> None:
+    client = TestClient(app)
+    first = client.post("/api/v1/projects", json={"name": "N6 run A"}, headers={"x-actor": "alice"}).json()
+    second = client.post("/api/v1/projects", json={"name": "N6 run B"}, headers={"x-actor": "alice"}).json()
+    environment = client.post(f"/api/v1/projects/{second['id']}/environments", json={"name": "fixture", "base_url": "http://127.0.0.1:9"}, headers={"x-actor": "alice"}).json()
+    case = client.post(f"/api/v1/projects/{second['id']}/test-cases", json={"name": "health", "payload": {"method": "GET", "url": "/health"}}, headers={"x-actor": "alice"}).json()
+    run = client.post(f"/api/v1/projects/{second['id']}/runs", json={"environment_id": environment["id"], "test_case_version_id": case["versions"][0]["id"], "idempotency_key": "n6-cross-project"}, headers={"x-actor": "alice"}).json()
+    assert first["id"] != second["id"]
+    assert client.get(f"/api/v1/runs/{run['id']}/diagnostics", headers={"x-actor": "bob"}).status_code == 404

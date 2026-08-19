@@ -21,6 +21,7 @@ from .auth import (
     clear_login_failures,
     create_session,
     current_identity,
+    get_project_role,
     hash_password,
     login_allowed,
     record_login_failure,
@@ -929,6 +930,10 @@ def get_diagnostics_failures(project_id: str, error_code: str | None = None, lim
 def get_run_diagnostics(run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunDiagnosticsOut:
     run = db.get(models.TestRun, run_id)
     if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    # Do not reveal whether a Run belongs to another project. Same-project
+    # non-admin members still receive the normal RBAC 403 below.
+    if get_project_role(db, run.project_id, identity) is None:
         raise HTTPException(status_code=404, detail="run not found")
     require_audit_read(db, run.project_id, identity)
     return RunDiagnosticsOut(**run_diagnostics(db, run))

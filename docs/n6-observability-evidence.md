@@ -7,7 +7,7 @@ N6_LOG_REDACTION = PASS
 N6_FAILURE_DIAGNOSTICS = PASS
 N6_COMPOSE_OBSERVABILITY_SMOKE = PASS
 N6_N1_N5_REGRESSION = PASS
-N6_FULL_ACCEPTANCE = PENDING_CHATGPT_REVIEW
+N6_FULL_ACCEPTANCE = PENDING_FINAL_CHATGPT_REVIEW
 ```
 
 ## 范围
@@ -45,12 +45,57 @@ diagnostics queue_depth = 0
 
 Worker 日志出现结构化 `run_finished` 事件，执行成功 Run 未依赖真实客户系统或生产凭证。
 
+## ChatGPT 补充验收证据
+
+根据内部 ChatGPT 复核要求，补充 Smoke `e2e/n6_observability_compose_smoke.py` 使用一次性合成 Secret 验证：
+
+```text
+secret_leak_scan = pass
+diagnostics_admin = pass
+diagnostics_tester_viewer = pass
+diagnostics_cross_project = pass
+run_existence_hidden = pass
+prometheus_rules_loaded = pass
+prometheus_query = success
+artifacts_scanned = 4
+protocol_files_unchanged = pass
+```
+
+扫描面包含 API/Worker Compose 日志、`/metrics`、Prometheus rules/query 响应、summary/failures/Run diagnostics 响应和四类 Artifact；均未发现合成 Secret 明文。诊断接口覆盖 platform admin、project admin、tester、viewer、自有项目、跨项目 summary/failures/Run diagnostics 及不存在 Run；跨项目 Run diagnostics 统一隐藏为 404。
+
+规则校验：
+
+```text
+docker run --rm --entrypoint promtool -v infra/alerts.yml:/tmp/alerts.yml:ro prom/prometheus:v2.54.1 check rules /tmp/alerts.yml
+SUCCESS: 4 rules found
+Prometheus /api/v1/rules: testops-local-baseline loaded
+```
+
+N6 变更未修改 `worker/app/container_runtime.py`、`worker/app/task_runner.py`、`backend/app/redaction.py`，因此没有把 request ID 引入 `task-request-v2`，也没有改变已有 v1/v2 执行传输协议。
+
+终态埋点只在实际终态迁移路径计数：重复回调会被终态/租约检查拦截；stale recovery、证据不完整和执行终态分别只计一次。
+
+N1–N5 真实 Compose 回归结果：
+
+```text
+N2 auth/rbac/logout = pass
+N3 CI token/failure matrix = pass
+N4 plan/CI plan/serial/cancel/restart/artifacts = pass
+N5 variables/secrets/api-case-v2/plan/CI/restart/artifacts = pass
+N5 Playwright page E2E run 1 = 1 passed
+N5 Playwright page E2E run 2 = 1 passed
+```
+
 ## 回归门禁
 
 - `ruff check backend worker fixtures e2e`：PASS。
 - `mypy backend/app worker/app`：PASS。
 - `python -m compileall -q backend worker fixtures e2e`：PASS。
 - `python -m pytest backend/tests worker/tests fixtures -q`：PASS。
+- `python e2e/n6_observability_compose_smoke.py`：PASS，动态泄漏扫描与 RBAC/Prometheus 证据通过。
+- `docker run --rm --entrypoint promtool ... check rules ...`：PASS，4 rules found。
+- `npm run e2e`：连续两次各 `1 passed`。
+- N2/N3/N4/N5 Compose Smoke：全部 PASS，输出见本文件上方补充证据。
 - `python -m pytest backend/tests/test_n6_observability.py -q`：4 passed。
 - `npm --prefix frontend run build`：PASS，包含 `/diagnostics` 页面。
 - `docker compose config --quiet`：PASS。
@@ -58,4 +103,4 @@ Worker 日志出现结构化 `run_finished` 事件，执行成功 Run 未依赖�
 
 ## 后续验收
 
-Prometheus 当前只负责本地采集与规则评估，不接入 Grafana、Alertmanager、短信、邮件、Slack 或外部告警平台。N6 完成 ChatGPT 复核后，项目整体继续进入下一独立节点；N1–N5 的 API、Worker、计划、CI、变量/Secret 和前端回归协议未被重建或修改。
+Prometheus 当前只负责本地采集与规则评估，不接入 Grafana、Alertmanager、短信、邮件、Slack 或外部告警平台。以上补充证据已闭合实现与回归门禁，等待 ChatGPT 将 `N6_FULL_ACCEPTANCE` 从待复核状态正式改为 PASS；在此之前不进入 N7。N1–N5 的 API、Worker、计划、CI、变量/Secret 和前端回归协议未被重建或修改。
