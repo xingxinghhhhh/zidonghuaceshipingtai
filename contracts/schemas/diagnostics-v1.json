@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://testops.local/contracts/diagnostics-v1.json",
+  "title": "TestOps diagnostics v1",
+  "type": "object",
+  "required": ["generated_at", "project_id", "runs_by_status", "plan_runs_by_status", "workers", "queue_depth", "recent_errors"],
+  "properties": {
+    "generated_at": {"type": "string", "format": "date-time"},
+    "project_id": {"type": "string", "minLength": 1},
+    "runs_by_status": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "plan_runs_by_status": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "workers": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+    "queue_depth": {"type": "integer"},
+    "recent_errors": {"type": "array", "items": {"type": "object", "required": ["error_code", "count"], "properties": {"error_code": {"type": "string"}, "count": {"type": "integer", "minimum": 1}}, "additionalProperties": false}}
+  },
+  "additionalProperties": false
+}

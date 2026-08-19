@@ -36,7 +36,21 @@ from .auth import (
 from .config import get_settings
 from .crypto import SecretKeyUnavailable, assert_key_configured, encrypt_secret
 from .db import assert_database_ready, get_db, init_db
+from .diagnostics import project_failures, project_summary, run_diagnostics
 from .execution import execute_run, register_worker
+from .observability import (
+    REQUEST_ID_HEADER,
+    configure_structured_logging,
+    log_event,
+    new_request_id,
+    observe_api,
+    observe_run,
+    record_auth,
+    record_ci_gate,
+    render_metrics,
+    reset_request_context,
+    set_request_context,
+)
 from .plans import (
     CHILD_TERMINAL_STATES,
     plan_content_hash,
@@ -55,6 +69,8 @@ from .schemas import (
     CITokenCreate,
     CITokenCreated,
     CITokenOut,
+    DiagnosticFailureOut,
+    DiagnosticsSummaryOut,
     EnvironmentCreate,
     EnvironmentOut,
     EnvironmentSecretOut,
@@ -74,6 +90,7 @@ from .schemas import (
     ProjectOut,
     QualityGateOut,
     RunCreate,
+    RunDiagnosticsOut,
     RunOut,
     TestCaseCreate,
     TestCaseOut,
@@ -103,7 +120,7 @@ app.add_middleware(
     allow_origins=[get_settings().web_origin],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["content-type", "x-csrf-token"],
+    allow_headers=["content-type", "x-csrf-token", "x-request-id"],
 )
 
 
@@ -116,8 +133,30 @@ async def same_origin_for_state_changes(request: Request, call_next: Callable[[R
     return await call_next(request)
 
 
+@app.middleware("http")
+async def request_observability(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    request_id = new_request_id(request.headers.get(REQUEST_ID_HEADER))
+    token = set_request_context(request_id=request_id)
+    started = __import__("time").monotonic()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        response.headers[REQUEST_ID_HEADER] = request_id
+        return response
+    finally:
+        route = request.scope.get("route")
+        route_name = getattr(route, "path", None) or ("/unknown" if request.url.path.startswith("/api/") else request.url.path)
+        duration = __import__("time").monotonic() - started
+        if request.url.path != "/metrics":
+            observe_api(request.method, str(route_name), status, duration)
+            log_event("api_request", method=request.method, route=str(route_name), status=status, duration_ms=round(duration * 1000, 2))
+        reset_request_context(token)
+
+
 @app.on_event("startup")
 def startup() -> None:
+    configure_structured_logging()
     init_db()
 
 
@@ -260,13 +299,23 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/metrics", include_in_schema=False)
+def metrics(db: Session = Depends(get_db)) -> Response:
+    # Refreshing DB-backed gauges here keeps a standalone scrape useful even
+    # when no execution request has recently touched the process.
+    project_summary(db, "__all__")
+    return Response(content=render_metrics(), media_type="text/plain; version=0.0.4")
+
+
 @app.post("/api/v1/auth/login", response_model=UserOut)
 def login(payload: LoginRequest, response: Response, db: Session = Depends(get_db)) -> UserOut:
     if not login_allowed(payload.username):
+        record_auth("rate_limited")
         raise HTTPException(status_code=429, detail="too many login attempts")
     user = db.query(models.User).filter(models.User.username == payload.username).first()
     if user is None or not user.active or not verify_password(user.password_hash, payload.password):
         record_login_failure(payload.username)
+        record_auth("failure")
         raise HTTPException(status_code=401, detail="invalid username or password")
     clear_login_failures(payload.username)
     _session, raw_token, raw_csrf = create_session(db, user)
@@ -274,6 +323,7 @@ def login(payload: LoginRequest, response: Response, db: Session = Depends(get_d
     settings = get_settings()
     response.set_cookie(settings.session_cookie_name, raw_token, max_age=settings.session_ttl_seconds, httponly=True, secure=settings.cookie_secure, samesite="lax", path="/")
     response.set_cookie(settings.csrf_cookie_name, raw_csrf, max_age=settings.session_ttl_seconds, httponly=False, secure=settings.cookie_secure, samesite="lax", path="/")
+    record_auth("success")
     return serialize_user(user)
 
 
@@ -741,6 +791,7 @@ def ci_get_plan_quality_gate(plan_run_id: str, db: Session = Depends(get_db), to
     require_ci_scope(token, "run:read")
     plan_run = _ci_plan_run_for_token(plan_run_id, db, token)
     gate = plan_quality_gate(db, plan_run)
+    record_ci_gate(gate.status)
     record(db, actor=f"ci:{token.token_id}", action="ci_plan_quality_gate.read", resource_type="plan_run", resource_id=plan_run.id, project_id=plan_run.project_id, metadata={"status": gate.status, "reason": gate.reason})
     db.commit()
     return gate
@@ -862,6 +913,27 @@ def get_run(run_id: str, db: Session = Depends(get_db), identity: Identity = Dep
     return serialize_run(db, run)
 
 
+@app.get("/api/v1/projects/{project_id}/diagnostics/summary", response_model=DiagnosticsSummaryOut)
+def get_diagnostics_summary(project_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> DiagnosticsSummaryOut:
+    require_audit_read(db, project_id, identity)
+    return DiagnosticsSummaryOut(**project_summary(db, project_id))
+
+
+@app.get("/api/v1/projects/{project_id}/diagnostics/failures", response_model=list[DiagnosticFailureOut])
+def get_diagnostics_failures(project_id: str, error_code: str | None = None, limit: int = 20, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> list[DiagnosticFailureOut]:
+    require_audit_read(db, project_id, identity)
+    return [DiagnosticFailureOut(**item) for item in project_failures(db, project_id, error_code, limit)]
+
+
+@app.get("/api/v1/runs/{run_id}/diagnostics", response_model=RunDiagnosticsOut)
+def get_run_diagnostics(run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunDiagnosticsOut:
+    run = db.get(models.TestRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    require_audit_read(db, run.project_id, identity)
+    return RunDiagnosticsOut(**run_diagnostics(db, run))
+
+
 @app.post("/api/v1/runs/{run_id}/cancel", response_model=RunOut)
 def cancel_run(run_id: str, db: Session = Depends(get_db), identity: Identity = Depends(actor_from_headers)) -> RunOut:
     run = db.get(models.TestRun, run_id)
@@ -877,6 +949,7 @@ def cancel_run(run_id: str, db: Session = Depends(get_db), identity: Identity = 
             attempt.finished_at = now()
         record(db, actor=identity.username, actor_user_id=identity.user_id, action="run.cancelled", resource_type="run", resource_id=run.id, project_id=run.project_id)
         db.commit()
+        observe_run("cancelled", run.source)
     return serialize_run(db, run)
 
 
@@ -1006,6 +1079,7 @@ def ci_quality_gate(run_id: str, db: Session = Depends(get_db), token: CIIdentit
     require_ci_scope(token, "run:read")
     run = _ci_run_for_token(run_id, db, token)
     gate = quality_gate(db, run)
+    record_ci_gate(gate.status)
     record(db, actor=f"ci:{token.token_id}", action="ci_quality_gate.read", resource_type="run", resource_id=run.id, project_id=run.project_id, metadata={"status": gate.status, "reason": gate.reason})
     db.commit()
     return gate

@@ -391,6 +391,53 @@ class AuditOut(StrictModel):
     created_at: datetime
 
 
+class DiagnosticErrorOut(StrictModel):
+    error_code: str
+    count: int
+
+
+class DiagnosticsSummaryOut(StrictModel):
+    generated_at: datetime
+    project_id: str
+    runs_by_status: dict[str, int]
+    plan_runs_by_status: dict[str, int]
+    workers: dict[str, int]
+    queue_depth: int
+    recent_errors: list[DiagnosticErrorOut]
+
+
+class DiagnosticFailureOut(StrictModel):
+    run_id: str
+    attempt_id: str
+    attempt_number: int
+    status: str
+    error_code: str | None
+    worker_id: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class RunDiagnosticAttemptOut(StrictModel):
+    attempt_id: str
+    attempt_number: int
+    status: str
+    worker_id: str | None
+    error_code: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    heartbeat_at: datetime | None
+
+
+class RunDiagnosticsOut(StrictModel):
+    run_id: str
+    project_id: str
+    status: str
+    stage: str
+    current_error_code: str | None
+    attempts: list[RunDiagnosticAttemptOut]
+    artifact_count: int
+
+
 class RunOut(StrictModel):
     id: str
     project_id: str

@@ -16,6 +16,7 @@ from . import models
 from .audit import record
 from .config import get_settings
 from .execution import execute_run
+from .observability import log_event, observe_plan_run
 from .schemas import (
     PlanGateFailure,
     PlanItemOut,
@@ -186,6 +187,7 @@ def _sync_child_statuses(db: Session, rows: list[models.PlanRunItem]) -> None:
 def _finish_plan(db: Session, plan_run: models.PlanRun, rows: list[models.PlanRunItem]) -> None:
     if any(row.status in {"pending", "running"} for row in rows):
         return
+    previous_status = plan_run.status
     if plan_run.status == "cancelled" or any(row.status == "cancelled" for row in rows):
         plan_run.status = "cancelled"
     elif all(row.status in {"passed", "skipped"} for row in rows):
@@ -195,6 +197,9 @@ def _finish_plan(db: Session, plan_run: models.PlanRun, rows: list[models.PlanRu
     plan_run.finished_at = now()
     plan_run.lease_id = None
     plan_run.heartbeat_at = now()
+    if previous_status not in CHILD_TERMINAL_STATES:
+        observe_plan_run(plan_run.status, plan_run.source)
+        log_event("plan_run_finished", plan_run_id=plan_run.id, status=plan_run.status)
 
 
 def _prepare_next_child(db: Session, plan_run_id: str) -> str | None:

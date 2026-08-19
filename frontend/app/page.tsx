@@ -68,6 +68,7 @@ export default function ProjectPage() {
         <article className="card"><div className="step">04 / SECRETS</div><h2>安全凭证</h2><p className="muted">只显示名称和配置状态，保存后输入框立即清空。</p><form onSubmit={saveSecret}><label htmlFor="secret-name">凭证名</label><input id="secret-name" value={secretName} onChange={(event) => setSecretName(event.target.value)} required /><label htmlFor="secret-value">凭证值</label><input id="secret-value" type="password" value={secretValue} onChange={(event) => setSecretValue(event.target.value)} required /><button type="submit" disabled={busy || !secretValue}>{busy ? "保存中…" : "保存安全凭证"}</button></form><div className="config-list">{secrets.map((item) => <span key={item.name}><strong>{item.name}</strong><small>已配置 · 明文不可读取</small></span>)}</div></article>
       </section>
       <section className="next-panel"><div><span className="step">NEXT</span><h2>开始定义 API 用例</h2><p className="muted">可以创建 v1 健康检查，也可以创建引用普通变量/安全凭证的 api-case-v2。</p></div><Link className="button-link" href={`/cases?project_id=${project.id}&environment_id=${environment.id}`}>进入 API 用例 →</Link></section>
+      <section className="next-panel"><div><span className="step">N6 / OPERATIONS</span><h2>查看运行诊断</h2><p className="muted">管理员可以按项目查看 Worker、队列、错误码和最近失败。</p></div><Link className="button-link" href={`/diagnostics?project_id=${project.id}`}>进入运行诊断 →</Link></section>
     </>}
   </main>;
 }

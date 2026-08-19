@@ -40,3 +40,5 @@ export type Artifact = { id: string; kind: string; object_key: string; sha256: s
 export type Run = { id: string; status: string; attempts: Array<{ id: string; attempt_number: number; status: string; error_code?: string | null }>; artifacts: Artifact[] };
 export type PlanRunItem = { id: string; ordinal: number; test_case_version_id: string; status: string; test_run_id: string | null; error_code: string | null; run?: Run | null };
 export type PlanRun = { id: string; project_id: string; plan_version_id: string; environment_id: string; status: string; items: PlanRunItem[]; created_at: string; finished_at: string | null };
+export type DiagnosticsSummary = { generated_at: string; project_id: string; runs_by_status: Record<string, number>; plan_runs_by_status: Record<string, number>; workers: Record<string, number>; queue_depth: number; recent_errors: Array<{ error_code: string; count: number }> };
+export type DiagnosticFailure = { run_id: string; attempt_id: string; attempt_number: number; status: string; error_code: string | null; worker_id: string | null; started_at: string | null; finished_at: string | null };

@@ -22,6 +22,7 @@ dependencies = [
   "docker>=7,<8",
   "argon2-cffi>=23.1,<26",
   "cryptography>=42,<47",
+  "prometheus-client>=0.20,<1",
 ]
 
 [project.optional-dependencies]

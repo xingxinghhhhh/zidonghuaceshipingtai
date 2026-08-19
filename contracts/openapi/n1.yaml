@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Enterprise TestOps Platform N5
+  title: Enterprise TestOps Platform N6
   version: 0.1.0
 servers:
   - url: http://localhost:8000
@@ -9,6 +9,8 @@ paths:
     get: {responses: {"200": {description: healthy}}}
   /readyz:
     get: {responses: {"200": {description: ready}}}
+  /metrics:
+    get: {responses: {"200": {description: Prometheus metrics with fixed low-cardinality labels}}}
   /api/v1/projects:
     post: {operationId: createProject, responses: {"201": {description: created}}}
   /api/v1/projects/{project_id}/environments:
@@ -43,12 +45,18 @@ paths:
     post: {responses: {"201": {description: queued}, "400": {description: invalid}}}
   /api/v1/runs/{run_id}:
     get: {responses: {"200": {description: run}}}
+  /api/v1/runs/{run_id}/diagnostics:
+    get: {responses: {"200": {description: administrator-only run stage, attempts, errors, and artifact count}, "403": {description: project administrator required}}}
   /api/v1/runs/{run_id}/cancel:
     post: {responses: {"200": {description: cancelled}}}
   /api/v1/runs/{run_id}/retry:
     post: {responses: {"200": {description: retried}}}
   /api/v1/runs/{run_id}/artifacts:
     get: {responses: {"200": {description: artifacts}}}
+  /api/v1/projects/{project_id}/diagnostics/summary:
+    get: {responses: {"200": {description: project-scoped operational summary}, "403": {description: project administrator required}}}
+  /api/v1/projects/{project_id}/diagnostics/failures:
+    get: {responses: {"200": {description: recent project-scoped failures}, "403": {description: project administrator required}}}
   /api/v1/ci/projects/{project_id}/runs:
     post:
       responses:

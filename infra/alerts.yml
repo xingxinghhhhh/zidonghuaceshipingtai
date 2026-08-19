@@ -1,0 +1,30 @@
+groups:
+  - name: testops-local-baseline
+    rules:
+      - alert: TestOpsApiDown
+        expr: up{job="testops-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: TestOps API metrics endpoint is unavailable
+      - alert: TestOpsQueueBacklog
+        expr: testops_queue_depth{queue="testops.api"} > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: TestOps execution queue backlog is high
+      - alert: TestOpsWorkerOffline
+        expr: testops_workers{status="offline"} > 0 or testops_workers{status="stale"} > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: TestOps worker is offline or stale
+      - alert: TestOpsArtifactWriteFailures
+        expr: increase(testops_artifact_operations_total{result="failure"}[10m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: TestOps artifact write failed

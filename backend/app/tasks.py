@@ -4,6 +4,7 @@ from celery import Celery
 from redis import Redis
 
 from .config import get_settings
+from .observability import STALE_RECOVERIES, log_event
 
 settings = get_settings()
 celery_app = Celery("testops", broker=settings.celery_broker_url, backend=settings.celery_result_backend)
@@ -71,6 +72,8 @@ def execute_run_task(run_id: str) -> None:
     from .execution import claim_run, execute_run
 
     worker_id = settings.worker_id
+    task_id = getattr(getattr(celery_app, "current_task", None), "request", None)
+    log_event("celery_task_started", task_id=getattr(task_id, "id", None), run_id=run_id, worker_id=worker_id)
     db = SessionLocal()
     claimed = claim_run(db, run_id, worker_id)
     if claimed is None:
@@ -97,6 +100,7 @@ def execute_run_task(run_id: str) -> None:
         plan_run_id = plan_run_id_for_child(run_id)
         if plan_run_id is not None:
             advance_plan_task.delay(plan_run_id)
+        log_event("celery_task_finished", task_id=getattr(task_id, "id", None), run_id=run_id, worker_id=worker_id)
 
 
 @celery_app.task(name="testops.advance_plan", acks_late=True)  # type: ignore[untyped-decorator]
@@ -119,6 +123,8 @@ def recover_stale_runs_task() -> int:
         plan_run_ids = plan_run_ids_with_recovered_children(db)
     finally:
         db.close()
+    STALE_RECOVERIES.labels(kind="run", result="recovered" if recovered else "none").inc()
+    log_event("stale_recovery", kind="run", recovered=recovered)
     for plan_run_id in plan_run_ids:
         advance_plan_task.delay(plan_run_id)
     return recovered
@@ -134,6 +140,8 @@ def recover_stale_plan_runs_task() -> int:
         plan_run_ids = recover_stale_plan_run_ids(db)
     finally:
         db.close()
+    STALE_RECOVERIES.labels(kind="plan_run", result="recovered" if plan_run_ids else "none").inc()
+    log_event("stale_recovery", kind="plan_run", recovered=len(plan_run_ids))
     for plan_run_id in plan_run_ids:
         advance_plan_task.delay(plan_run_id)
     return len(plan_run_ids)

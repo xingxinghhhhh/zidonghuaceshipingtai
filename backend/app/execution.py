@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .models import Artifact, Environment, TestAttempt, TestCaseVersion, TestRun, WorkerRecord
+from .observability import log_event, observe_run, record_artifact, record_error
 from .redaction import redact_json_bytes, redact_text, redact_value
 from .schemas import ApiCaseV1, ApiCaseV2
 from .state_machine import TERMINAL_STATES, transition
@@ -45,7 +46,12 @@ def _artifact(db: Session, run: TestRun, attempt: TestAttempt, kind: str, conten
         raise ValueError("unsupported artifact kind")
     digest = sha256(content).hexdigest()
     object_key = f"projects/{run.project_id}/runs/{run.id}/attempts/{attempt.id}/{kind}/{digest}"
-    stored = store.put(object_key, content, content_type)
+    try:
+        stored = store.put(object_key, content, content_type)
+    except Exception:
+        record_artifact("put", "failure")
+        raise
+    record_artifact("put", "success")
     existing = db.scalar(select(Artifact).where(Artifact.attempt_id == attempt.id, Artifact.kind == kind))
     if existing is not None:
         if existing.object_key != stored.object_key or existing.sha256 != stored.sha256 or existing.byte_size != stored.byte_size:
@@ -120,6 +126,9 @@ def _mark_infra_error(
     attempt.heartbeat_at = _utc()
     run.finished_at = _utc()
     db.commit()
+    record_error(error_code)
+    observe_run("infra_error", run.source)
+    log_event("run_finished", run_id=run.id, attempt_id=attempt.id, status="infra_error", error_code=error_code, worker_id=worker_id)
     return True
 
 
@@ -191,6 +200,9 @@ def recover_stale_runs(db: Session) -> int:
             attempt.heartbeat_at = _utc()
             run.finished_at = _utc()
             recovered += 1
+            record_error("worker_lost")
+            observe_run("infra_error", run.source)
+            log_event("run_finished", run_id=run.id, attempt_id=attempt.id, status="infra_error", error_code="worker_lost", worker_id=attempt.worker_id)
     if recovered:
         db.commit()
     return recovered
@@ -297,6 +309,9 @@ def execute_run(
             attempt.heartbeat_at = _utc()
             run.finished_at = _utc()
             db.commit()
+            record_error("artifact_write_failed")
+            observe_run("evidence_incomplete", run.source)
+            log_event("run_finished", run_id=run.id, attempt_id=attempt.id, status="evidence_incomplete", error_code="artifact_write_failed", worker_id=worker_id)
         return run
     if not _is_owned(db, run, attempt, worker_id, lease_id):
         db.rollback()
@@ -309,6 +324,9 @@ def execute_run(
     attempt.heartbeat_at = _utc()
     run.finished_at = _utc()
     db.commit()
+    record_error(error_code)
+    observe_run(final_status, run.source, duration_seconds=duration_ms / 1000)
+    log_event("run_finished", run_id=run.id, attempt_id=attempt.id, status=final_status, error_code=error_code, worker_id=worker_id, duration_ms=duration_ms)
     return run
 
 
@@ -323,4 +341,5 @@ def register_worker(db: Session, worker_id: str, protocol_version: str, capabili
         record.status = "online"
         record.last_heartbeat = _utc()
     db.commit()
+    log_event("worker_registered", worker_id=worker_id, protocol_version=protocol_version)
     return record
