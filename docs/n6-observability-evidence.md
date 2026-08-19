@@ -7,7 +7,7 @@ N6_LOG_REDACTION = PASS
 N6_FAILURE_DIAGNOSTICS = PASS
 N6_COMPOSE_OBSERVABILITY_SMOKE = PASS
 N6_N1_N5_REGRESSION = PASS
-N6_FULL_ACCEPTANCE = PENDING_FINAL_CHATGPT_REVIEW
+N6_FULL_ACCEPTANCE = PASS
 ```
 
 ## 范围
@@ -103,4 +103,4 @@ N5 Playwright page E2E run 2 = 1 passed
 
 ## 后续验收
 
-Prometheus 当前只负责本地采集与规则评估，不接入 Grafana、Alertmanager、短信、邮件、Slack 或外部告警平台。以上补充证据已闭合实现与回归门禁，等待 ChatGPT 将 `N6_FULL_ACCEPTANCE` 从待复核状态正式改为 PASS；在此之前不进入 N7。N1–N5 的 API、Worker、计划、CI、变量/Secret 和前端回归协议未被重建或修改。
+Prometheus 当前只负责本地采集与规则评估，不接入 Grafana、Alertmanager、短信、邮件、Slack 或外部告警平台。以上补充证据已闭合实现与回归门禁，并经内部 ChatGPT 复核确认 `N6_FULL_ACCEPTANCE = PASS`。N1–N5 的 API、Worker、计划、CI、变量/Secret 和前端回归协议未被重建或修改。

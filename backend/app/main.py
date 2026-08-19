@@ -61,6 +61,7 @@ from .plans import (
     serialize_plan_run,
     serialize_plan_version,
 )
+from .release import assert_release_settings
 from .schemas import (
     ArtifactOut,
     AttemptOut,
@@ -157,6 +158,8 @@ async def request_observability(request: Request, call_next: Callable[[Request],
 
 @app.on_event("startup")
 def startup() -> None:
+    if get_settings().app_env.strip().lower() in {"service", "release"}:
+        assert_release_settings()
     configure_structured_logging()
     init_db()
 

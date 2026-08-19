@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     auth_rate_limit_window_seconds: int = 300
     worker_service_token: str = "worker-dev-only"
     secret_master_key: str | None = None
+    local_auth_bypass: bool = False
+    release_config_version: str = "release-config-v1"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

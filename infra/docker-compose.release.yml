@@ -1,0 +1,104 @@
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:?POSTGRES_DB must be set}"
+      POSTGRES_USER: "${POSTGRES_USER:?POSTGRES_USER must be set}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
+    ports: !override
+      - "127.0.0.1:${POSTGRES_PORT:?POSTGRES_PORT must be set}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?POSTGRES_USER must be set} -d ${POSTGRES_DB:?POSTGRES_DB must be set}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    ports: !override
+      - "127.0.0.1:${REDIS_PORT:?REDIS_PORT must be set}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  minio:
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}"
+    ports: !override
+      - "127.0.0.1:${MINIO_PORT:?MINIO_PORT must be set}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:?MINIO_CONSOLE_PORT must be set}:9001"
+  fixture:
+    ports: !override
+      - "127.0.0.1:${FIXTURE_PORT:?FIXTURE_PORT must be set}:8010"
+  api:
+    environment:
+      APP_ENV: release
+      RELEASE_CONFIG_VERSION: release-config-v1
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL must be set}"
+      EXECUTION_MODE: celery
+      CELERY_BROKER_URL: "${CELERY_BROKER_URL:?CELERY_BROKER_URL must be set}"
+      CELERY_RESULT_BACKEND: "${CELERY_RESULT_BACKEND:?CELERY_RESULT_BACKEND must be set}"
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_BUCKET: "${S3_BUCKET:?S3_BUCKET must be set}"
+      S3_ACCESS_KEY: "${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}"
+      S3_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}"
+      TASK_IMAGE: "${TASK_IMAGE:?TASK_IMAGE must be set}"
+      WEB_ORIGIN: "${WEB_ORIGIN:?WEB_ORIGIN must be set}"
+      FIXTURE_BASE_URL: http://fixture:8010
+      TASK_ALLOWED_HOSTS: "${TASK_ALLOWED_HOSTS:?TASK_ALLOWED_HOSTS must be set}"
+      TASK_CONTAINER_NETWORK: "${TASK_CONTAINER_NETWORK:?TASK_CONTAINER_NETWORK must be set}"
+      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:?WORKER_SERVICE_TOKEN must be set}"
+      SECRET_MASTER_KEY: "${SECRET_MASTER_KEY:?SECRET_MASTER_KEY must be set}"
+      LOCAL_AUTH_BYPASS: "${LOCAL_AUTH_BYPASS:?LOCAL_AUTH_BYPASS must be set}"
+      COOKIE_SECURE: "${COOKIE_SECURE:?COOKIE_SECURE must be set}"
+    command: >-
+      sh -c "python -m backend.app.release_preflight && alembic upgrade head && alembic check &&
+      uvicorn backend.app.main:app --host 0.0.0.0 --port 8000"
+    ports: !override
+      - "127.0.0.1:${API_PORT:?API_PORT must be set}:8000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_started}
+      fixture: {condition: service_started}
+  worker:
+    image: "${TASK_IMAGE:?TASK_IMAGE must be set}"
+    environment:
+      APP_ENV: release
+      RELEASE_CONFIG_VERSION: release-config-v1
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL must be set}"
+      EXECUTION_MODE: celery
+      CELERY_BROKER_URL: "${CELERY_BROKER_URL:?CELERY_BROKER_URL must be set}"
+      CELERY_RESULT_BACKEND: "${CELERY_RESULT_BACKEND:?CELERY_RESULT_BACKEND must be set}"
+      TASK_IMAGE: "${TASK_IMAGE:?TASK_IMAGE must be set}"
+      TASK_CONTAINER_NETWORK: "${TASK_CONTAINER_NETWORK:?TASK_CONTAINER_NETWORK must be set}"
+      TASK_ALLOWED_HOSTS: "${TASK_ALLOWED_HOSTS:?TASK_ALLOWED_HOSTS must be set}"
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_BUCKET: "${S3_BUCKET:?S3_BUCKET must be set}"
+      S3_ACCESS_KEY: "${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}"
+      S3_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}"
+      FIXTURE_BASE_URL: http://fixture:8010
+      WEB_ORIGIN: "${WEB_ORIGIN:?WEB_ORIGIN must be set}"
+      LOCAL_AUTH_BYPASS: "${LOCAL_AUTH_BYPASS:?LOCAL_AUTH_BYPASS must be set}"
+      COOKIE_SECURE: "${COOKIE_SECURE:?COOKIE_SECURE must be set}"
+      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:?WORKER_SERVICE_TOKEN must be set}"
+      SECRET_MASTER_KEY: "${SECRET_MASTER_KEY:?SECRET_MASTER_KEY must be set}"
+    command: >-
+      sh -c "python -m backend.app.release_preflight && celery -A backend.app.tasks.celery_app worker
+      --loglevel=INFO --concurrency=1 --queues=testops.api --hostname=testops-worker@%h
+      --beat --schedule=/tmp/celerybeat-schedule"
+    depends_on:
+      api: {condition: service_started}
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_started}
+  web:
+    build:
+      args:
+        NEXT_PUBLIC_API_BASE_URL: "${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL must be set}"
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: "${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL must be set}"
+    ports: !override
+      - "127.0.0.1:${WEB_PORT:?WEB_PORT must be set}:3000"
+  prometheus:
+    ports: !override
+      - "127.0.0.1:${PROMETHEUS_PORT:?PROMETHEUS_PORT must be set}:9090"

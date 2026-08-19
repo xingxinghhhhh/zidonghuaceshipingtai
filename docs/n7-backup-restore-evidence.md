@@ -83,7 +83,7 @@ N7_SECRET_KEY_BOUNDARY = PASS
 N7_FAIL_CLOSED_RECOVERY = PASS
 N7_SECURITY_INVALIDATION = PASS
 N7_N1_N6_REGRESSION = PASS
-N7_FULL_ACCEPTANCE = PENDING_FINAL_CHATGPT_REVIEW
+N7_FULL_ACCEPTANCE = PASS
 ```
 
-N1-N6 回归门禁已通过：后端/Worker/Fixture 全量测试、Ruff、mypy、compileall、Compose config、Alembic check、前端生产构建、Playwright 页面 E2E，以及 N2-N6 Compose Smoke 均通过；在内部 ChatGPT 最终复核前不进入 N8。
+N1-N6 回归门禁已通过：后端/Worker/Fixture 全量测试、Ruff、mypy、compileall、Compose config、Alembic check、前端生产构建、Playwright 页面 E2E，以及 N2-N6 Compose Smoke 均通过；内部 ChatGPT 已确认 `N7_FULL_ACCEPTANCE = PASS`，后续节点由上线基线计划决定。
