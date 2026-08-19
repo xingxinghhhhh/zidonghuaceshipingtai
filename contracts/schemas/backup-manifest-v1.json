@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://enterprise-testops.local/contracts/schemas/backup-manifest-v1.json",
+  "title": "TestOps backup manifest v1",
+  "type": "object",
+  "required": [
+    "manifest_version",
+    "backup_id",
+    "created_at",
+    "source_git_sha",
+    "schema_revision",
+    "database",
+    "object_store",
+    "secret_key",
+    "restore_policy",
+    "integrity"
+  ],
+  "properties": {
+    "manifest_version": {"const": "backup-manifest-v1"},
+    "backup_id": {"type": "string", "minLength": 1},
+    "created_at": {"type": "string", "minLength": 1},
+    "source_git_sha": {"type": "string", "minLength": 1},
+    "schema_revision": {"type": "string", "minLength": 1},
+    "database": {
+      "type": "object",
+      "required": ["engine", "version", "dump_file", "dump_sha256", "dump_byte_size", "encryption"],
+      "properties": {
+        "engine": {"const": "postgresql"},
+        "version": {"type": "string", "minLength": 1},
+        "dump_file": {"const": "postgres.dump.enc"},
+        "dump_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "dump_byte_size": {"type": "integer", "minimum": 1},
+        "encryption": {
+          "type": "object",
+          "required": ["algorithm", "nonce_bytes", "aad"],
+          "properties": {
+            "algorithm": {"const": "AES-256-GCM"},
+            "nonce_bytes": {"const": 12},
+            "aad": {"const": "testops:n7:postgres-dump:v1"}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "object_store": {
+      "type": "object",
+      "required": ["backend", "bucket", "inventory_file", "object_count", "total_byte_size", "inventory_sha256"],
+      "properties": {
+        "backend": {"const": "minio"},
+        "bucket": {"type": "string", "minLength": 1},
+        "inventory_file": {"const": "objects.jsonl"},
+        "object_count": {"type": "integer", "minimum": 0},
+        "total_byte_size": {"type": "integer", "minimum": 0},
+        "inventory_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "additionalProperties": false
+    },
+    "secret_key": {
+      "type": "object",
+      "required": ["required", "key_version", "key_fingerprint"],
+      "properties": {
+        "required": {"const": true},
+        "key_version": {"const": "local-v1"},
+        "key_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "additionalProperties": false
+    },
+    "restore_policy": {
+      "type": "object",
+      "required": ["invalidate_sessions", "revoke_ci_tokens", "require_worker_bearer_reinjection"],
+      "properties": {
+        "invalidate_sessions": {"const": true},
+        "revoke_ci_tokens": {"const": true},
+        "require_worker_bearer_reinjection": {"const": true}
+      },
+      "additionalProperties": false
+    },
+    "integrity": {
+      "type": "object",
+      "required": ["algorithm"],
+      "properties": {"algorithm": {"const": "sha256"}},
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
