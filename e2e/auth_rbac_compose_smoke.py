@@ -7,12 +7,13 @@ import httpx
 
 BASE = os.getenv("TESTOPS_API_BASE", "http://localhost:8000")
 ADMIN_PASSWORD = os.environ["TESTOPS_ADMIN_PASSWORD"]
+ADMIN_USERNAME = os.getenv("TESTOPS_ADMIN_USERNAME", "admin")
 VIEWER_PASSWORD = "n2-viewer-password-123"
 
 
 def main() -> None:
     admin = httpx.Client(base_url=BASE, timeout=10)
-    assert admin.post("/api/v1/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD}).status_code == 200
+    assert admin.post("/api/v1/auth/login", json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD}).status_code == 200
     assert admin.get("/api/v1/auth/me").status_code == 200
     user_response = admin.post("/api/v1/platform/users", json={"username": "n2-viewer", "password": VIEWER_PASSWORD})
     assert user_response.status_code in {201, 409}, user_response.text

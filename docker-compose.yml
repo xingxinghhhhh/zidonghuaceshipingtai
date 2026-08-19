@@ -11,9 +11,11 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    networks: [control_net]
   redis:
     image: redis:7-alpine
     ports: ["6379:6379"]
+    networks: [control_net]
   minio:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
@@ -22,12 +24,14 @@ services:
       MINIO_ROOT_PASSWORD: minioadmin
     ports: ["9000:9000", "9001:9001"]
     volumes: ["minio_data:/data"]
+    networks: [control_net]
   fixture:
     build:
       context: .
       dockerfile: infra/python.Dockerfile
     command: uvicorn fixtures.api_target.main:app --host 0.0.0.0 --port 8010
     ports: ["8010:8010"]
+    networks: [control_net, runtime_net]
   api:
     build:
       context: .
@@ -52,6 +56,7 @@ services:
       WORKER_SERVICE_TOKEN: worker-dev-only
       SECRET_MASTER_KEY: testops-compose-dev-master-key-change-me
       COOKIE_SECURE: "false"
+    networks: [control_net]
     command: sh -c "alembic upgrade head && uvicorn backend.app.main:app --host 0.0.0.0 --port 8000"
     volumes: ["artifacts:/data/artifacts"]
     ports: ["8000:8000"]
@@ -73,7 +78,11 @@ services:
       WORKER_LEASE_SECONDS: 30
       WORKER_HEARTBEAT_INTERVAL_SECONDS: 5
       TASK_IMAGE: enterprise-testops-platform-worker
-      TASK_CONTAINER_NETWORK: enterprise-testops-platform_default
+      TASK_CONTAINER_NETWORK: enterprise-testops-platform_runtime_net
+      TASK_RUNTIME_URL: http://task-runtime:8081
+      TASK_RUNTIME_SERVICE_TOKEN: task-runtime-dev-only
+      TASK_IMAGE_ALLOWLIST: enterprise-testops-platform-worker
+      TASK_RUNTIME_NETWORK: enterprise-testops-platform_runtime_net
       TASK_CPU_LIMIT: 500000000
       TASK_MEMORY_LIMIT: 256m
       TASK_PIDS_LIMIT: 64
@@ -91,13 +100,40 @@ services:
       SECRET_MASTER_KEY: testops-compose-dev-master-key-change-me
     command: celery -A backend.app.tasks.celery_app worker --loglevel=INFO --concurrency=1 --queues=testops.api --hostname=testops-worker@%h --beat --schedule=/tmp/celerybeat-schedule
     user: "10001:10001"
-    group_add: ["0"]
-    volumes: ["artifacts:/data/artifacts", "/var/run/docker.sock:/var/run/docker.sock"]
+    volumes: ["artifacts:/data/artifacts"]
+    networks: [control_net, runtime_net]
     depends_on:
       api: {condition: service_started}
       postgres: {condition: service_healthy}
       redis: {condition: service_started}
       minio: {condition: service_started}
+      task-runtime: {condition: service_healthy}
+  task-runtime:
+    build:
+      context: .
+      dockerfile: infra/runtime.Dockerfile
+    environment:
+      TASK_IMAGE: enterprise-testops-platform-worker
+      TASK_IMAGE_ALLOWLIST: enterprise-testops-platform-worker
+      TASK_CONTAINER_NETWORK: enterprise-testops-platform_runtime_net
+      TASK_RUNTIME_NETWORK: enterprise-testops-platform_runtime_net
+      TASK_RUNTIME_SERVICE_TOKEN: task-runtime-dev-only
+      TASK_ALLOWED_HOSTS: fixture
+      TASK_CPU_LIMIT: 500000000
+      TASK_MEMORY_LIMIT: 256m
+      TASK_PIDS_LIMIT: 64
+      TASK_TIMEOUT_GRACE_SECONDS: 5
+      TASK_RUNTIME_MAX_INPUT_BYTES: 1048576
+    command: python -m runtime.app.server
+    user: "10001:10001"
+    group_add: ["0"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    networks: [runtime_net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
   web:
     build:
       context: ./frontend
@@ -109,6 +145,7 @@ services:
       NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
     ports: ["3000:3000"]
     depends_on: [api]
+    networks: [control_net]
   prometheus:
     image: prom/prometheus:v2.54.1
     command:
@@ -120,7 +157,12 @@ services:
       - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./infra/alerts.yml:/etc/prometheus/alerts.yml:ro
     depends_on: [api]
+    networks: [control_net]
 volumes:
   artifacts:
   minio_data:
   prometheus_data:
+networks:
+  control_net:
+  runtime_net:
+    internal: true

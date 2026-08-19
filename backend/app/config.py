@@ -5,6 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_env: str = "development"
+    service_role: str = "api"
     database_url: str = "sqlite:///./testops.db"
     artifact_root: str = "./.artifacts"
     artifact_backend: str = "local"
@@ -21,6 +22,11 @@ class Settings(BaseSettings):
     task_pids_limit: int = 64
     task_timeout_grace_seconds: int = 5
     task_allowed_hosts: str = "fixture"
+    task_runtime_url: str = "http://task-runtime:8081"
+    task_runtime_service_token: str = "task-runtime-dev-only"
+    task_image_allowlist: str = "enterprise-testops-platform-worker"
+    task_runtime_network: str | None = None
+    task_runtime_max_input_bytes: int = 1_048_576
     s3_endpoint_url: str | None = None
     s3_bucket: str = "testops-artifacts"
     s3_access_key: str = "minioadmin"

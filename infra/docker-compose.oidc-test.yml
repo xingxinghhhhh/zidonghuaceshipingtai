@@ -15,6 +15,7 @@ services:
       interval: 3s
       timeout: 2s
       retries: 20
+    networks: [control_net]
   api:
     depends_on:
       oidc-provider: {condition: service_healthy}

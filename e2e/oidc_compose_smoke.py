@@ -77,7 +77,7 @@ def main() -> None:
         with httpx.Client(base_url=api_url, timeout=15, follow_redirects=False) as client:
             start = client.get("/api/v1/auth/oidc/start")
             if start.status_code != 307:
-                raise AssertionError("OIDC start did not return a redirect")
+                raise AssertionError(f"OIDC start did not return a redirect: {start.status_code} {start.text}")
             location = start.headers["location"]
             parsed = urlparse(location)
             provider_location = f"http://127.0.0.1:{provider_port}{parsed.path}?{parsed.query}"

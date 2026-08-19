@@ -94,6 +94,7 @@ def validate_release_settings(settings: Settings | None = None, *, environ: Mapp
         environ,
         (
             "APP_ENV",
+            "SERVICE_ROLE",
             "RELEASE_CONFIG_VERSION",
             "EXECUTION_MODE",
             "DATABASE_URL",
@@ -158,6 +159,15 @@ def validate_release_settings(settings: Settings | None = None, *, environ: Mapp
         raise ReleaseConfigError("S3 credentials must not use development placeholders")
     if _is_placeholder(settings.secret_master_key) or _is_placeholder(settings.worker_service_token):
         raise ReleaseConfigError("SECRET_MASTER_KEY and WORKER_SERVICE_TOKEN must be externally injected")
+    if settings.service_role not in {"api", "worker", "runtime"}:
+        raise ReleaseConfigError("SERVICE_ROLE is unsupported")
+    if settings.service_role in {"worker", "runtime"}:
+        required_runtime: tuple[str, ...] = ("TASK_RUNTIME_SERVICE_TOKEN", "TASK_RUNTIME_NETWORK", "TASK_IMAGE_ALLOWLIST")
+        if settings.service_role == "worker":
+            required_runtime += ("TASK_RUNTIME_URL",)
+        _require_environment(environ, required_runtime)
+        if _is_placeholder(environ.get("TASK_RUNTIME_SERVICE_TOKEN")):
+            raise ReleaseConfigError("TASK_RUNTIME_SERVICE_TOKEN must be externally injected")
     if settings.local_auth_bypass:
         raise ReleaseConfigError("LOCAL_AUTH_BYPASS must be false in the release profile")
     if not settings.cookie_secure:
@@ -172,12 +182,19 @@ def validate_release_settings(settings: Settings | None = None, *, environ: Mapp
         raise ReleaseConfigError("AUTH_MODE must be oidc in the release profile")
     if not settings.task_container_network or _is_placeholder(settings.task_container_network):
         raise ReleaseConfigError("TASK_CONTAINER_NETWORK must be explicit")
+    if settings.service_role == "worker":
+        _validate_url("TASK_RUNTIME_URL", settings.task_runtime_url, {"http", "https"})
+        if urlparse(settings.task_runtime_url).hostname != "task-runtime":
+            raise ReleaseConfigError("TASK_RUNTIME_URL must target the internal task-runtime service")
     hosts = [host.strip() for host in settings.task_allowed_hosts.split(",") if host.strip()]
     if not hosts or any(host == "*" or "/" in host or "://" in host for host in hosts):
         raise ReleaseConfigError("TASK_ALLOWED_HOSTS must contain explicit host names")
     image_ref = settings.task_image.rsplit("/", 1)[-1]
     if _is_placeholder(settings.task_image) or settings.task_image.endswith(":latest") or (":" not in image_ref and "@" not in image_ref):
         raise ReleaseConfigError("TASK_IMAGE must include an explicit tag or digest and cannot use latest")
+    allowed_images = {item.strip() for item in environ.get("TASK_IMAGE_ALLOWLIST", "").split(",") if item.strip()}
+    if settings.service_role in {"worker", "runtime"} and settings.task_image not in allowed_images:
+        raise ReleaseConfigError("TASK_IMAGE must be present in TASK_IMAGE_ALLOWLIST")
 
     secrets = {
         "database password": database_password,

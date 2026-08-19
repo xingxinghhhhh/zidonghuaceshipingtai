@@ -32,6 +32,7 @@ services:
   api:
     environment:
       APP_ENV: release
+      SERVICE_ROLE: api
       RELEASE_CONFIG_VERSION: release-config-v1
       DATABASE_URL: "${DATABASE_URL:?DATABASE_URL must be set}"
       EXECUTION_MODE: celery
@@ -42,6 +43,7 @@ services:
       S3_ACCESS_KEY: "${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}"
       S3_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}"
       TASK_IMAGE: "${TASK_IMAGE:?TASK_IMAGE must be set}"
+      TASK_IMAGE_ALLOWLIST: "${TASK_IMAGE_ALLOWLIST:?TASK_IMAGE_ALLOWLIST must be set}"
       WEB_ORIGIN: "${WEB_ORIGIN:?WEB_ORIGIN must be set}"
       FIXTURE_BASE_URL: http://fixture:8010
       TASK_ALLOWED_HOSTS: "${TASK_ALLOWED_HOSTS:?TASK_ALLOWED_HOSTS must be set}"
@@ -80,13 +82,18 @@ services:
     image: "${TASK_IMAGE:?TASK_IMAGE must be set}"
     environment:
       APP_ENV: release
+      SERVICE_ROLE: worker
       RELEASE_CONFIG_VERSION: release-config-v1
       DATABASE_URL: "${DATABASE_URL:?DATABASE_URL must be set}"
       EXECUTION_MODE: celery
       CELERY_BROKER_URL: "${CELERY_BROKER_URL:?CELERY_BROKER_URL must be set}"
       CELERY_RESULT_BACKEND: "${CELERY_RESULT_BACKEND:?CELERY_RESULT_BACKEND must be set}"
       TASK_IMAGE: "${TASK_IMAGE:?TASK_IMAGE must be set}"
+      TASK_IMAGE_ALLOWLIST: "${TASK_IMAGE_ALLOWLIST:?TASK_IMAGE_ALLOWLIST must be set}"
       TASK_CONTAINER_NETWORK: "${TASK_CONTAINER_NETWORK:?TASK_CONTAINER_NETWORK must be set}"
+      TASK_RUNTIME_URL: http://task-runtime:8081
+      TASK_RUNTIME_NETWORK: "${TASK_RUNTIME_NETWORK:?TASK_RUNTIME_NETWORK must be set}"
+      TASK_RUNTIME_SERVICE_TOKEN: "${TASK_RUNTIME_SERVICE_TOKEN:?TASK_RUNTIME_SERVICE_TOKEN must be set}"
       TASK_ALLOWED_HOSTS: "${TASK_ALLOWED_HOSTS:?TASK_ALLOWED_HOSTS must be set}"
       S3_ENDPOINT_URL: http://minio:9000
       S3_BUCKET: "${S3_BUCKET:?S3_BUCKET must be set}"
@@ -123,6 +130,34 @@ services:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       minio: {condition: service_started}
+      task-runtime: {condition: service_healthy}
+  task-runtime:
+    build:
+      context: .
+      dockerfile: infra/runtime.Dockerfile
+    environment:
+      APP_ENV: release
+      SERVICE_ROLE: runtime
+      TASK_IMAGE: "${TASK_IMAGE:?TASK_IMAGE must be set}"
+      TASK_IMAGE_ALLOWLIST: "${TASK_IMAGE_ALLOWLIST:?TASK_IMAGE_ALLOWLIST must be set}"
+      TASK_CONTAINER_NETWORK: "${TASK_CONTAINER_NETWORK:?TASK_CONTAINER_NETWORK must be set}"
+      TASK_RUNTIME_NETWORK: "${TASK_RUNTIME_NETWORK:?TASK_RUNTIME_NETWORK must be set}"
+      TASK_RUNTIME_SERVICE_TOKEN: "${TASK_RUNTIME_SERVICE_TOKEN:?TASK_RUNTIME_SERVICE_TOKEN must be set}"
+      TASK_ALLOWED_HOSTS: "${TASK_ALLOWED_HOSTS:?TASK_ALLOWED_HOSTS must be set}"
+      TASK_CPU_LIMIT: "${TASK_CPU_LIMIT:-500000000}"
+      TASK_MEMORY_LIMIT: "${TASK_MEMORY_LIMIT:-256m}"
+      TASK_PIDS_LIMIT: "${TASK_PIDS_LIMIT:-64}"
+      TASK_TIMEOUT_GRACE_SECONDS: "${TASK_TIMEOUT_GRACE_SECONDS:-5}"
+      TASK_RUNTIME_MAX_INPUT_BYTES: "${TASK_RUNTIME_MAX_INPUT_BYTES:-1048576}"
+    command: python -m runtime.app.server
+    user: "10001:10001"
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    networks: [runtime_net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
   web:
     build:
       args:

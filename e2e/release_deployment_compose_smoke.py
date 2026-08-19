@@ -30,7 +30,7 @@ def _free_port() -> int:
 def _run(command: list[str], *, env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if check and result.returncode != 0:
-        raise AssertionError(f"release command failed with exit code {result.returncode}: {command[1:4]}")
+        raise AssertionError(f"release command failed with exit code {result.returncode}: {command[1:4]}\n{result.stderr[-4000:]}")
     return result
 
 
@@ -78,10 +78,12 @@ def _release_values(project: str) -> dict[str, str]:
     minio_password = f"s3-{suffix}"
     master_key = f"master-{suffix}"
     worker_token = f"worker-{suffix}"
+    runtime_token = f"runtime-{suffix}"
     task_image = f"testops-release-worker:{suffix[:12]}"
     api_port = _free_port()
     return {
         "APP_ENV": "release",
+        "SERVICE_ROLE": "worker",
         "RELEASE_CONFIG_VERSION": "release-config-v1",
         "EXECUTION_MODE": "celery",
         "POSTGRES_DB": "testops",
@@ -98,12 +100,17 @@ def _release_values(project: str) -> dict[str, str]:
         "S3_BUCKET": "testops-artifacts",
         "SECRET_MASTER_KEY": master_key,
         "WORKER_SERVICE_TOKEN": worker_token,
+        "TASK_RUNTIME_SERVICE_TOKEN": runtime_token,
         "WEB_ORIGIN": "https://testops-release.internal",
         "NEXT_PUBLIC_API_BASE_URL": f"http://127.0.0.1:{api_port}",
         "FIXTURE_BASE_URL": "http://fixture:8010",
         "TASK_ALLOWED_HOSTS": "fixture",
         "TASK_IMAGE": task_image,
-        "TASK_CONTAINER_NETWORK": f"{project}_default",
+        "TASK_IMAGE_ALLOWLIST": task_image,
+        "TASK_CONTAINER_NETWORK": f"{project}_runtime_net",
+        "TASK_RUNTIME_NETWORK": f"{project}_runtime_net",
+        "TASK_RUNTIME_URL": "http://task-runtime:8081",
+        "TASK_RUNTIME_MAX_INPUT_BYTES": "1048576",
         "LOCAL_AUTH_BYPASS": "false",
         "COOKIE_SECURE": "true",
         "AUTH_MODE": "oidc",

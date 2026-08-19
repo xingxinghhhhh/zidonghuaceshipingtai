@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -87,6 +88,23 @@ def main() -> int:
             "app_env": "release",
             "execution_mode": "celery",
             "images": sorted(set(args.image)),
+            "runtime_protocol_version": "task-runtime-v1",
+            "runtime_image": "enterprise-testops-platform-task-runtime",
+            "runtime_image_digest": os.environ.get("TASK_RUNTIME_IMAGE_DIGEST", "not-recorded"),
+            "task_image": os.environ.get("TASK_IMAGE", "not-recorded"),
+            "task_image_digest": os.environ.get("TASK_IMAGE_DIGEST", "not-recorded"),
+            "runtime_socket_holder": "task-runtime",
+            "runtime_network": os.environ.get("TASK_RUNTIME_NETWORK", "not-recorded"),
+            "worker_socket": False,
+            "task_container_socket": False,
+            "runtime_policy_hash": hashlib.sha256(json.dumps({
+                "user": "10001:10001",
+                "privileged": False,
+                "read_only": True,
+                "cap_drop": ["ALL"],
+                "network": os.environ.get("TASK_RUNTIME_NETWORK", "not-recorded"),
+            }, sort_keys=True).encode()).hexdigest(),
+            "runtime_service_token_name": "TASK_RUNTIME_SERVICE_TOKEN",
             "secret_status": {
                 "externally_injected": True,
                 "recorded_names_only": [
@@ -96,10 +114,11 @@ def main() -> int:
                     "SECRET_MASTER_KEY",
                     "WORKER_SERVICE_TOKEN",
                     "OIDC_CLIENT_SECRET",
+                    "TASK_RUNTIME_SERVICE_TOKEN",
                 ],
             },
             "deployment_constraints": {
-                "docker_socket_worker_only": True,
+                "docker_socket_runtime_only": True,
                 "private_compose_only": True,
                 "no_real_customer_data": True,
                 "no_production_credentials_in_repository": True,

@@ -84,9 +84,10 @@ def execute_run_task(run_id: str) -> None:
     heartbeat = threading.Thread(target=_heartbeat_loop, args=(run.id, attempt.id, worker_id, lease_id, stop), daemon=True)
     heartbeat.start()
     try:
-        from worker.app.container_runtime import TaskContainerRuntime
+        from worker.app.runtime_client import TaskRuntimeClient
 
-        execute_run(db, run, attempt, worker_id=worker_id, lease_id=lease_id, request_runner=TaskContainerRuntime().run)
+        runtime_client = TaskRuntimeClient(run.id, attempt.id, lease_id, str(getattr(task_id, "id", "")))
+        execute_run(db, run, attempt, worker_id=worker_id, lease_id=lease_id, request_runner=runtime_client.run)
     except Exception:
         db.rollback()
         _fail_claimed_task(run.id, attempt.id, worker_id, lease_id, "worker_exception")

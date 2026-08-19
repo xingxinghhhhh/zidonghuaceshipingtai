@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://enterprise-testops.local/contracts/task-runtime-v1.json",
+  "title": "task-runtime-v1 execution request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol_version", "execution_key", "case_protocol", "input_mode", "input_sha256", "input_byte_size", "deadline_at"],
+  "properties": {
+    "protocol_version": {"const": "task-runtime-v1"},
+    "execution_key": {
+      "type": "object", "additionalProperties": false,
+      "required": ["run_id", "attempt_id", "lease_id", "celery_task_id"],
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1},
+        "attempt_id": {"type": "string", "minLength": 1},
+        "lease_id": {"type": "string", "minLength": 1},
+        "celery_task_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "case_protocol": {"enum": ["api-case-v1", "api-case-v2"]},
+    "input_mode": {"enum": ["task_payload_env", "task_request_stdin"]},
+    "input_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "input_byte_size": {"type": "integer", "minimum": 1, "maximum": 1048576},
+    "deadline_at": {"type": "string", "minLength": 1}
+  }
+}
